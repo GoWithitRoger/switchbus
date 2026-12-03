@@ -1,5 +1,7 @@
 name: test
-on: [push, pull_request]
+# Runs on pull requests and by hand. Add `push` once the repository is public:
+# macOS runners are billed at ten times the rate on private repositories.
+on: [pull_request, workflow_dispatch]
 jobs:
   macos:
     runs-on: macos-latest

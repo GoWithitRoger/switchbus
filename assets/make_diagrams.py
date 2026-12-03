@@ -136,7 +136,7 @@ def bus_scene():
 
 
 def scheduler_scene():
-    s = Scene(14.0, "Heavy jobs take turns in memory; a job that grows past its cap is stopped")
+    s = Scene(14.0, "Heavy jobs take turns in memory; a job that grows past its memory limit is stopped")
     x0, y0, full, h = 120, 230, 720, 70
     s.add("text", dict(x=40, y=40, font_family=SANS, font_size=20, fill=DIM), text="The compute scheduler")
     s.add("text", dict(x=x0, y=y0 - 14, font_family=SANS, font_size=16, fill=DIM), text="machine memory")
@@ -156,10 +156,10 @@ def scheduler_scene():
 
     status(120, "running", 1.0, 6.0, TEAL)
     status(120, "finished", 6.3, 13.3)
-    status(400, "waiting for memory", 2.5, 6.4, ACCENT)
+    status(400, "waiting its turn", 2.5, 6.4, ACCENT)
     status(400, "running", 6.7, 13.3, VIOLET)
     status(620, "running", 8.5, 10.0, CORAL)
-    status(620, "over its cap", 10.1, 10.8, RED)
+    status(620, "over its limit", 10.1, 10.8, RED)
     status(620, "stopped", 11.0, 13.3, RED)
     # Memory blocks.
     s.add("rect", dict(x=x0, y=y0, height=h, rx=10, fill=TEAL),
@@ -172,9 +172,9 @@ def scheduler_scene():
     s.add("line", dict(x1=x0 + 370, y1=y0 - 6, x2=x0 + 370, y2=y0 + h + 6, stroke=LINE, stroke_width=2,
                        stroke_dasharray="5 4"), {"opacity": shown(8.5, 11.2)})
     s.add("text", dict(x=x0 + 374, y=y0 + h + 24, font_family=SANS, font_size=14, fill=LINE),
-          {"opacity": shown(8.5, 11.2)}, "C's cap")
+          {"opacity": shown(8.5, 11.2)}, "C's limit")
     caption(s, "Two heavy jobs never run together. B waits its turn.", 0.4, 7.8, 384)
-    caption(s, "A job that grows past its cap is stopped in under a second.", 8.3, 13.3, 384)
+    caption(s, "A job that grows past its memory limit is stopped within a second.", 8.3, 13.3, 384)
     return s, (0.5, 4.0, 7.5, 9.5, 10.7, 12.0)
 
 
