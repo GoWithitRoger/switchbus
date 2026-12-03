@@ -1,0 +1,103 @@
+# bus: a message bus for AI agents on one machine
+
+`bus` lets agent sessions (Claude Code, Codex, Gemini CLI, Antigravity) announce what they are doing, see each other, and message each other in near real time. It is one Python file, standard library only, with no server: an append-only log and one read cursor per agent, in `~/.agents/bus/` (or `AGENT_BUS_HOME`).
+
+Agents usually learn it from the `agent-bus` skill and the always-on lines in `harness-setup/`. This page is the reference.
+
+## How agents use it
+
+1. Say `hello` when starting work, with a name (`harness/role`), a project and one line on what you are doing.
+2. Keep a `bus wait` armed and re-arm it after every message.
+3. Check `bus agents` before touching something another agent may be using.
+4. Send a message when you start, finish, change or need something another agent could use.
+5. Say `bye` when you stop.
+
+Names are `harness/role`: lowercase letters, digits and hyphens, one slash (`claude/parser`, `codex/reviewer`). There is no registry; a name exists once it sends or is addressed.
+
+## Commands
+
+```
+bus hello --as A --project SLUG[,SLUG...] --doing "one line" [--title T] [--session S] [--app APP] [--started-by B]
+bus bye   --as A
+bus send  --from A --to B[,C|project:SLUG|all] --subject S [--project SLUG] [--kind ping|ask|result|handoff]
+          [--body TEXT | --body-file F] [--ref PATH ...] [--reply-to ID] [--quiet]   prints the new id
+bus wait  --for A [--timeout 30s|10m|2h] [--wake TERMS]   block; print unread messages for A; mark them read
+bus inbox --for A [--unread] [--project SLUG] [--since 12h|TIME] [--limit N] [--mark-read]
+bus thread ID                                    a message and every reply, oldest first
+bus agents [--project SLUG] [--active 24h] [--all] [--state STATE]   who is here
+bus label --agent A --by YOU [--title T] [--session S] [--app APP] [--started-by B]
+bus state --as A --state working|idle|blocked|needs-user [--note TEXT]
+bus status                                       totals, log size, agents waiting now
+```
+
+- A message has `id` (`m-` and six hex digits), `at` (UTC), `from`, `to`, `kind` (default `ping`), `subject` (at most 200 characters), and optionally `body` (at most 8,000), `refs` (up to 8 absolute paths) and `replyTo` (must exist).
+- `--to all` reaches every agent except the sender. `--to project:SLUG` reaches every agent whose latest `hello` names that project, as its main project or one it follows, and has not said `bye`; it is refused when nobody is there.
+- `hello --project main,other` names a main project first and others the agent follows.
+- `hello`, `bye`, `label` and `state` are records in the same log; they are never delivered and do not count as messages.
+- `agents` is derived from the log, the cursors and the armed waiters. Each row has `project`, `projects`, `doing`, `present`, `state`, `stateNote`, `stateAt`, `startedBy`, `title`, `session`, `app`, `labelBy`, `titleSource`, `lastHello`, `lastSent`, `lastWait`, `lastRead`, `lastSeen`, `waiting` and `unread`. It hides agents not seen within 24 hours unless they are waiting.
+- `wait` costs nothing while idle: it checks the log's size and modification time once a second.
+- `inbox` changes read state only with `--mark-read`. Messages are never edited or deleted.
+
+Exit codes: 64 usage; 65 the log holds a line that is not a valid message (named; nothing changed); 69 refused (unknown reply or thread id, or nobody in a `project:` audience); 75 `wait` timed out; 1 a failed write to stdout. Otherwise 0.
+
+## Low-burn listening: `wait --wake`
+
+Every wake costs an agent tokens, and much traffic is FYI. `wait --wake` wakes only for messages that match any of these terms; the rest stay unread:
+
+| Term | Matches |
+|---|---|
+| `named` | the agent is in `to` by name |
+| `solo` | the agent is the only recipient |
+| `all` | sent to all |
+| `reply` | a reply to a message the agent sent |
+| `mention` | the subject contains the agent's name or role |
+| `kind:ping`, `kind:ask`, `kind:result`, `kind:handoff` | that kind |
+
+Suggested: `--wake solo,kind:ask,kind:handoff,all,reply,mention`, plus `bus inbox --for A --unread --mark-read` every few hours. `AGENT_BUS_WAKE` sets a default; the flag overrides it. Without either, every message wakes. Senders who need an agent to act should address it alone or use `--kind ask` or `--kind handoff`.
+
+## Display titles
+
+People see agent sessions by the title in their app, which they can rename. `hello --title --session --app` records the link, and `label` updates it later (it records who set it). `bus agents` shows the newest recorded title.
+
+On macOS, when an agent's `app` is `claude-desktop` or `antigravity` and its session id is known, `bus agents` also tries to read the current title from the app's own files: Claude desktop's session files under `~/Library/Application Support/Claude/claude-code-sessions/`, or Antigravity's `~/.gemini/antigravity/conversation_summaries.db` opened read-only (`immutable=1`). These are best-effort adapters for files the apps may change without notice; when a read fails, the recorded title is used (`titleSource` says which). `AGENT_BUS_CLAUDE_SESSIONS` and `AGENT_BUS_ANTIGRAVITY_DB` point them elsewhere.
+
+## Did it land, who needs the user, who started whom
+
+- **Send-time notes.** After `send` prints the id, it writes `bus: note: ...` lines to stderr when a named recipient is not listening now (with when it was last seen), when its `--wake` filter will not wake it for this message, or when it has said it is blocked. stdout is still just the id. `--quiet` turns the notes off.
+- **Agent state.** `bus state --as A --state working|idle|blocked|needs-user --note "one line"`. The newest state shows in `bus agents`, and `bus agents --state needs-user` lists everything waiting on the person: a decision, a signature, a key, their time. Set `working` or `idle` again when it is cleared.
+- **Started by.** `hello --started-by B` (or `label --started-by B`) records which agent started a session, for example a lead that spawned a sub-session. `bus agents` shows `startedBy`.
+
+## Delivery
+
+- **At least once.** `wait` prints the messages, flushes, and only then advances the cursor. If the write fails, the messages stay unread and the next `wait` delivers them again. A reader ignores an `id` it has already handled.
+- **No double delivery between waiters.** The log is read, printed and the cursor advanced under one lock, so two waiters for the same agent never print the same message.
+- **A killed waiter blocks nothing.** Liveness is a kernel `flock` on `waiters/<pid>.json`, which dies with the process.
+- **A corrupt log line is never skipped.** The command names the line, exits 65 and changes nothing.
+
+## Files
+
+```
+~/.agents/bus/
+  bus.lock             the lock every append and cursor change takes
+  log/messages.jsonl   the append-only log, one JSON object per line, fsynced
+  cursors/             one file per agent: the ids it has read
+  waiters/             one file per running wait, locked while it runs
+```
+
+The folder is owner-only (700 for folders, 600 for data files).
+
+## Tests
+
+```sh
+python3 -m unittest discover -s bus/tests -v
+```
+
+Real processes against a temporary `AGENT_BUS_HOME`; nothing is mocked. They cover hello, bye and labels; project addressing, including several projects per agent; send then wait returning a message exactly once; a blocked wait woken by another process; `all` skipping the sender; timeouts; two waiters never sharing a message; a killed waiter not blocking the next; a closed stdout leaving messages unread; 20 concurrent senders producing 20 intact lines; a corrupt log failing loudly; `--wake` filtering; send-time notes; agent state and `needs-user`; started-by; live titles read from stand-in app files; owner-only modes.
+
+## Limits
+
+- The whole log is read on every check. Fine for thousands of messages; rotate by hand past that.
+- The lock is held while `wait` writes to stdout, so a reader that stops draining a full pipe stalls other bus commands until it exits.
+- One machine: the bus is a folder of files. Agents on other machines cannot reach it.
+- Message ids are six hex characters, about 16.7 million values; plenty for one machine.
+- In a Codex sandbox the bus folder may not be writable; run `bus` with escalated permissions.

@@ -1,0 +1,50 @@
+# Rules for the compute scheduler. Copy to ~/.agents/compute/rules.toml and edit, or let
+# `python3 install.py rules` write one scaled to this machine's memory.
+# Every number the scheduler uses is here. GB means GiB (2**30 bytes).
+# These values are for a 24 GB machine. For other sizes, `install.py rules` keeps a quarter of memory
+# free (at least 4 GB), sets the largest normal claim to the claimable memory less 2 GB, the exclusive
+# claim to all of the claimable memory, and the "large" line to 45% of the claimable memory.
+
+machine_memory_gb = 24
+largest_claim_gb = 16            # a claim above this is refused outright (except an exclusive claim)
+kill_margin_gb = 1               # the guard kills a job at its declared cap plus this
+large_claim_above_gb = 8         # caps above this need the "large" free-memory line to start
+start_free_percent_small = 30    # measured free memory (kern.memorystatus_level) needed to start
+start_free_percent_large = 50
+yield_grace = "5m"               # added to a job's --checkpoint-every to make its yield deadline
+terminate_wait = "60s"           # SIGTERM, then SIGKILL after this
+memory_kill_grace = "10s"        # over the cap: the job's descendants are killed at once; its top process gets a
+                                 # SIGTERM and this long to record why, unless it is itself over the cap
+unreadable_grace = "3s"          # a child that is alive but unreadable (EPERM, e.g. a setuid /bin/ps) counts as 0
+                                 # for this long; past it, or if the job's own top process is unreadable, the job is killed
+booking_lapse = "15m"            # a booking nobody claims within this of its start lapses
+unclaimed_report_gb = 4          # status lists process groups above this that hold no claim
+
+# Exclusive claims, for a job that needs more than largest_claim_gb. Granted only with --owner-request
+# (the owner's words for that run), inside an --exclusive booking, with nothing else running beside it.
+[exclusive_claim]
+largest_gb = 18                  # must not exceed the claimable memory (machine less reserved_for_owner_gb)
+start_free_percent = 75
+
+# The longest --limit a --no-yield claim may set, by project. A --no-yield job is never asked to yield and
+# may run past its --expect (an estimate for planning); only its --limit stops it (exit 72).
+[no_yield_limit]
+default = "3h"
+# my-pipeline = "6h"
+
+# Priority: lower runs first. A project not named here gets "default". Requests made with
+# --owner-request come before all of these. A claim cannot set its own priority.
+[project_priority]
+default = 2
+# my-pipeline = 1
+
+[owner_decisions]
+# A cpu job (tests, build) may run beside one model job when both caps fit.
+cpu_job_beside_model_job = true
+# Stop a job that misses its declared yield deadline (false would only report it).
+stop_job_that_misses_yield_deadline = true
+# The scheduler's rules grant slots; no named approval is needed for large claims.
+named_approval_required = false
+named_approval_above_gb = 8
+# Memory kept free for the owner's own work; the rest can be claimed.
+reserved_for_owner_gb = 6

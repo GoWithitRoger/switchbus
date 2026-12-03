@@ -1,0 +1,1196 @@
+#!/usr/bin/env python3
+"""Machine-wide compute scheduler for one Mac: claims, a guard per claim, bookings and a ledger.
+
+Every heavy job runs under a claim. A claim is alive only while a process holds an flock on
+``state/claims/<id>.lock``: the waiting ``run``/``claim`` command first, then the guard. The guard measures
+the job's process tree and kills it when it breaks what it declared. All state changes happen under
+``state/state.lock``. Design and rules: README.md and rules.toml beside this file.
+
+Rules and state live in ~/.agents/compute. COMPUTE_HOME points the command at another folder holding
+rules.toml and state/ (the tests use it).
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import errno
+import fcntl
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, NoReturn
+
+EXIT_USAGE = 64
+EXIT_REFUSED = 69  # the claim can never be granted as asked
+EXIT_KILLED_MEMORY = 70  # the guard killed the job: over its cap, or the root or a pid could not be measured
+EXIT_KILLED_YIELD = 71  # the guard stopped the job: it missed its yield deadline
+EXIT_KILLED_LIMIT = 72  # the guard stopped a --no-yield job at its --limit
+EXIT_BUSY = 75  # the claim fits the machine but not now (--no-wait, or --wait ran out)
+
+GB = 2**30
+SAMPLE_S = 0.25  # how often a guard measures its job
+SCHEDULE_S = 1.0  # how often a guard runs the scheduler and re-reads its claim
+WAIT_POLL_S = 0.5  # how often a waiting claim checks for its grant
+RELEASE_TIMEOUT_S = 15.0  # `release` fails loudly if the guard has not let go by then
+RESULT_KEEP_S = 86400  # an unread `claim` outcome is dropped after this
+OUTCOME_EXIT = {"released": 0, "ended": 0, "killed_over_memory": EXIT_KILLED_MEMORY,
+                "killed_unmeasured": EXIT_KILLED_MEMORY,
+                "killed_missed_yield": EXIT_KILLED_YIELD,
+                "killed_past_limit": EXIT_KILLED_LIMIT}  # what `release` returns for how a claim ended
+RANK_OWNER_REQUEST, RANK_BOOKING, RANK_PROJECT_BASE = 0, 1, 10
+BOOKING_CONFLICT_HORIZON_S = 8 * 86400  # how far ahead a new booking is checked against the others
+
+Claim = dict[str, Any]  # one claims/<id>.json record
+Booking = dict[str, Any]  # one entry of bookings.json
+Procs = dict[int, tuple[int, int, str, str]]  # pid -> (parent pid, process group, start identity, name)
+
+
+class Refused(Exception):
+    """The request can never be granted as asked."""
+
+
+# ---------------------------------------------------------------- macOS process and memory measurement
+
+_libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+_libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+_PROC_ALL_PIDS = 1
+_PROC_PIDTBSDINFO, _BSDINFO_SIZE = 3, 136
+# struct rusage_info_v2: a 16-byte uuid, then uint64s; ri_resident_size is the 7th, ri_phys_footprint the 8th.
+_RUSAGE_INFO_V2, _RESIDENT_OFFSET, _FOOTPRINT_OFFSET = 2, 16 + 6 * 8, 16 + 7 * 8
+
+
+def all_processes() -> Procs:
+    """Every process this user can read. Raises OSError when the listing itself fails."""
+    for _ in range(4):  # the table can grow between sizing the buffer and filling it
+        needed = _libproc.proc_listpids(_PROC_ALL_PIDS, 0, None, 0)
+        if needed <= 0:
+            raise OSError(ctypes.get_errno(), "proc_listpids could not size the process table")
+        slots = needed // 4 + 64
+        buffer = (ctypes.c_int * slots)()
+        filled = _libproc.proc_listpids(_PROC_ALL_PIDS, 0, buffer, ctypes.sizeof(buffer))
+        if filled <= 0:
+            raise OSError(ctypes.get_errno(), "proc_listpids could not list processes")
+        if filled // 4 < slots:
+            procs: Procs = {}
+            info = ctypes.create_string_buffer(_BSDINFO_SIZE)
+            for pid in buffer[: filled // 4]:
+                if pid > 0 and _libproc.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, info, _BSDINFO_SIZE) == _BSDINFO_SIZE:
+                    raw = info.raw
+                    start = f"{int.from_bytes(raw[120:128], 'little')}.{int.from_bytes(raw[128:136], 'little')}"
+                    name = (raw[64:96].split(b"\0")[0] or raw[48:64].split(b"\0")[0]).decode(errors="replace")
+                    parent, group = int.from_bytes(raw[16:20], "little"), int.from_bytes(raw[100:104], "little")
+                    procs[pid] = (parent, group, start, name)
+            return procs
+    raise OSError("the process table kept growing while it was listed")
+
+
+def memory(pid: int, strict: bool = True) -> tuple[int, int]:
+    """(physical footprint, resident size) in bytes; the footprint includes Metal/MPS memory on Apple silicon,
+    the resident size includes mapped files such as model weights. (0, 0) once the process is gone. A process
+    that exists but cannot be read (another user's, a setuid child) raises OSError when ``strict``, so a guard
+    never counts it as zero without deciding to (``measure_job``); ``status`` passes strict=False to skip such
+    processes."""
+    buf = ctypes.create_string_buffer(512)
+    if _libproc.proc_pid_rusage(ctypes.c_int(pid), ctypes.c_int(_RUSAGE_INFO_V2), buf) != 0:
+        error = ctypes.get_errno()
+        if strict and error != errno.ESRCH:
+            raise OSError(error, f"could not measure pid {pid}: {os.strerror(error)}")
+        return 0, 0
+    raw = buf.raw
+    return (int.from_bytes(raw[_FOOTPRINT_OFFSET:_FOOTPRINT_OFFSET + 8], "little"),
+            int.from_bytes(raw[_RESIDENT_OFFSET:_RESIDENT_OFFSET + 8], "little"))
+
+
+def measure_job(pids: set[int], root: int, unreadable: dict[int, float], tolerated: set[int], grace: float,
+                now: float, measure: Callable[[int], tuple[int, int]] = memory) -> dict[int, tuple[int, int]]:
+    """``measure`` of every pid. A pid that is alive but unreadable (EPERM: a setuid child such as /bin/ps) counts
+    as (0, 0) for that sample; ``unreadable`` holds when each was first seen so, ``tolerated`` every pid ever so.
+    Raises OSError when the root cannot be measured, when a pid has stayed unreadable for more than ``grace``
+    seconds, or on any error other than EPERM (a pid that is gone is (0, 0) already)."""
+    sizes: dict[int, tuple[int, int]] = {}
+    for pid in pids:
+        try:
+            sizes[pid] = measure(pid)
+            unreadable.pop(pid, None)
+        except OSError as error:
+            if error.errno != errno.EPERM or pid == root:
+                raise
+            first = unreadable.setdefault(pid, now)
+            tolerated.add(pid)
+            if now - first > grace:
+                raise OSError(error.errno, f"pid {pid} has stayed unreadable for more than {grace:g} s: "
+                                           f"{os.strerror(error.errno)}") from error
+            sizes[pid] = (0, 0)
+    for pid in set(unreadable) - pids:  # gone from the job: a reused pid starts its grace afresh
+        del unreadable[pid]
+    return sizes
+
+
+def footprint(pid: int, strict: bool = True) -> int:
+    return memory(pid, strict)[0]
+
+
+def free_memory_percent() -> int:
+    """The figure ``memory_pressure -Q`` prints, read from the kernel directly."""
+    value, size = ctypes.c_int(0), ctypes.c_size_t(4)
+    if _libc.sysctlbyname(b"kern.memorystatus_level", ctypes.byref(value), ctypes.byref(size), None, 0) != 0:
+        raise OSError(ctypes.get_errno(), "could not read kern.memorystatus_level")
+    return value.value
+
+
+def job_pids(claim: Claim, procs: Procs, trust_group: bool) -> set[int]:
+    """The claim's job: its root process (when it is still the same process), every descendant, and for a
+    ``run`` job its process group. ``trust_group`` is for the job's own guard, which knows the group is its
+    child's even after the leader exits; anyone else needs the root's identity to match. ``members`` in the
+    claim are (pid, start) identities the guard has seen in the tree before: they stay in it, with their
+    descendants, after their parent dies, even when they started a session of their own."""
+    root = claim["job_pid"]
+    root_ok = root in procs and procs[root][2] == claim["job_start"]
+    members: set[int] = {root} if root_ok else set()
+    members |= {pid for pid, start in claim.get("members", []) if pid in procs and procs[pid][2] == start}
+    if claim["mode"] == "run" and (root_ok or trust_group):
+        members |= {pid for pid, (_, pgid, _, _) in procs.items() if pgid == root}
+    grew = True
+    while grew:
+        children = {pid for pid, (ppid, _, _, _) in procs.items() if ppid in members} - members
+        grew = bool(children)
+        members |= children
+    members.discard(os.getpid())
+    if claim.get("children_only"):  # `claim --children-only`: the root holds the claim; its descendants do the work
+        members.discard(root)
+    return members
+
+
+def root_alive(claim: Claim, procs: Procs) -> bool:
+    return claim["job_pid"] in procs and procs[claim["job_pid"]][2] == claim["job_start"]
+
+
+def signal_pids(pids: set[int], sig: int) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+# ---------------------------------------------------------------- parsing and formatting
+
+def parse_duration(text: str) -> float:
+    """'90s', '30m', '2h', '1h30m', '0.5s' -> seconds. Raises ValueError on anything else."""
+    parts = re.findall(r"(\d+(?:\.\d+)?)([smhd])", text)
+    if not parts or "".join(n + u for n, u in parts) != text:
+        raise ValueError(f"not a duration (use forms like 90s, 30m, 2h, 1h30m): {text!r}")
+    return sum(float(n) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[u] for n, u in parts)
+
+
+def parse_start(text: str, now: float) -> datetime:
+    """'+30m' (from now), 'HH:MM' (today, or tomorrow when already past), or 'YYYY-MM-DD HH:MM'. Local time."""
+    if text.startswith("+"):
+        return datetime.fromtimestamp(now + parse_duration(text[1:]))
+    if re.fullmatch(r"\d{1,2}:\d{2}", text):
+        today = datetime.fromtimestamp(now)
+        hour, minute = map(int, text.split(":"))
+        at = today.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        return at if at.timestamp() > now else at + timedelta(days=1)
+    return datetime.fromisoformat(text)
+
+
+def show_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 120:
+        return f"{seconds} s"
+    if seconds < 7200:
+        return f"{seconds // 60} m"
+    return f"{seconds / 3600:.1f} h"
+
+
+def clock(ts: float) -> str:
+    at = datetime.fromtimestamp(ts)
+    return at.strftime("%H:%M") if at.date() == datetime.now().date() else at.strftime("%a %d %b %H:%M")
+
+
+def gb(value: float) -> str:
+    return f"{value:g} GB"
+
+
+# ---------------------------------------------------------------- state
+
+class Home:
+    """The folder holding rules.toml and state/. CONSTRAINT: change state only inside ``with home.locked()``."""
+
+    def __init__(self) -> None:
+        self.root = Path(os.environ.get("COMPUTE_HOME") or Path.home() / ".agents" / "compute")
+        with open(self.root / "rules.toml", "rb") as handle:
+            rules = tomllib.load(handle)
+        pending = rules["owner_decisions"]
+        self.priority: dict[str, int] = rules["project_priority"]
+        self.claimable_gb: float = rules["machine_memory_gb"] - pending["reserved_for_owner_gb"]
+        self.largest_gb: float = rules["largest_claim_gb"]
+        self.kill_margin_gb: float = rules["kill_margin_gb"]
+        self.large_above_gb: float = rules["large_claim_above_gb"]
+        self.free_small: int = rules["start_free_percent_small"]
+        self.free_large: int = rules["start_free_percent_large"]
+        exclusive = rules["exclusive_claim"]
+        self.exclusive_largest_gb: float = exclusive["largest_gb"]
+        self.free_exclusive: int = exclusive["start_free_percent"]
+        if self.exclusive_largest_gb > self.claimable_gb:
+            raise ValueError("rules.toml: exclusive_claim.largest_gb is more than the claimable memory")
+        self.no_yield_limit = {project: parse_duration(text) for project, text in rules["no_yield_limit"].items()}
+        self.yield_grace = parse_duration(rules["yield_grace"])
+        self.terminate_wait = parse_duration(rules["terminate_wait"])
+        self.booking_lapse = parse_duration(rules["booking_lapse"])
+        self.unclaimed_gb: float = rules["unclaimed_report_gb"]
+        self.machine_gb: float = rules["machine_memory_gb"]
+        self.cpu_beside_model: bool = pending["cpu_job_beside_model_job"]
+        self.stop_on_missed_yield: bool = pending["stop_job_that_misses_yield_deadline"]
+        self.approval_required: bool = pending["named_approval_required"]
+        self.approval_above_gb: float = pending["named_approval_above_gb"]
+        self.state = self.root / "state"
+        self.claims_dir = self.state / "claims"
+        self.results_dir = self.state / "results"  # how each `claim` ended, until `release` reads it (or a day)
+        self.stops_dir = self.state / "stops"  # why the guard is stopping a job, for the job to read
+        self.stops_dir.mkdir(parents=True, exist_ok=True)
+        self.memory_kill_grace = parse_duration(rules["memory_kill_grace"])
+        self.unreadable_grace = parse_duration(rules["unreadable_grace"])
+        self.claims_dir.mkdir(parents=True, exist_ok=True)
+        self.state.chmod(0o700)  # owner-only: claims name projects and purposes
+        self._lock_fd: int | None = None
+
+    def locked(self) -> Home:
+        return self
+
+    def __enter__(self) -> Home:
+        self._lock_fd = os.open(self.state / "state.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        assert self._lock_fd is not None
+        os.close(self._lock_fd)
+        self._lock_fd = None
+
+    def _write(self, path: Path, value: Any) -> None:
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(json.dumps(value, indent=1))
+        os.replace(temporary, path)
+
+    def claims(self) -> dict[str, Claim]:
+        return {p.stem: json.loads(p.read_text()) for p in sorted(self.claims_dir.glob("*.json"))}
+
+    def claim(self, claim_id: str) -> Claim | None:
+        path = self.claims_dir / f"{claim_id}.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def save_claim(self, claim: Claim) -> None:
+        self._write(self.claims_dir / f"{claim['id']}.json", claim)
+
+    def remove_claim(self, claim_id: str) -> None:
+        for suffix in (".json", ".lock"):
+            (self.claims_dir / f"{claim_id}{suffix}").unlink(missing_ok=True)
+        (self.stops_dir / f"{claim_id}.json").unlink(missing_ok=True)
+
+    def open_claim_lock(self, claim_id: str) -> int:
+        """Open and flock the claim's liveness lock. The caller (then its guard) holds the descriptor."""
+        fd = os.open(self.claims_dir / f"{claim_id}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+
+    def holder_alive(self, claim_id: str) -> bool:
+        """True while some process still holds the claim's flock; the kernel drops it when the holder dies."""
+        try:
+            fd = os.open(self.claims_dir / f"{claim_id}.lock", os.O_RDWR)
+        except FileNotFoundError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+        return False
+
+    def bookings(self) -> dict[str, Booking]:
+        path = self.state / "bookings.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def save_bookings(self, bookings: dict[str, Booking]) -> None:
+        self._write(self.state / "bookings.json", bookings)
+
+    def log(self, event: str, **fields: Any) -> None:
+        line = {"at": datetime.now().isoformat(timespec="seconds"), "event": event, **fields}
+        with open(self.state / "ledger.jsonl", "a") as handle:
+            handle.write(json.dumps(line) + "\n")
+
+
+def summary(claim: Claim) -> dict[str, Any]:
+    keys = ("id", "agent", "project", "purpose", "kind", "memory_gb", "booking")
+    return {("claim" if k == "id" else k): claim[k] for k in keys if claim.get(k) is not None}
+
+
+# ---------------------------------------------------------------- bookings
+
+def occurrences(booking: Booking, now: float, horizon: float) -> list[tuple[float, float]]:
+    """(start, end) of each occurrence that ends after ``now`` and starts before ``now + horizon``."""
+    first = datetime.fromisoformat(booking["start"])
+    step = {"once": None, "daily": timedelta(days=1), "weekly": timedelta(days=7)}[booking["repeat"]]
+    found: list[tuple[float, float]] = []
+    k = max(0, int((now - first.timestamp()) // step.total_seconds()) - 1) if step else 0
+    while True:
+        start = (first + step * k).timestamp() if step else first.timestamp()  # local-time steps keep the clock hour
+        if start >= now + horizon:
+            return found
+        if start + booking["duration_s"] > now:
+            found.append((start, start + booking["duration_s"]))
+        if not step:
+            return found
+        k += 1
+
+
+def active_window(booking: Booking, now: float) -> tuple[float, float] | None:
+    """The occurrence in progress, unless it lapsed."""
+    for start, end in occurrences(booking, now, 0):
+        if start <= now and booking.get("lapsed_start") != start:
+            return start, end
+    return None
+
+
+def next_reserved(booking: Booking, now: float, horizon: float) -> tuple[float, float] | None:
+    """The first occurrence within the horizon that still reserves the machine: not lapsed, not already used."""
+    for start, end in occurrences(booking, now, horizon):
+        if start not in (booking.get("lapsed_start"), booking.get("consumed_start")):
+            return start, end
+    return None
+
+
+def conflicts(home: Home, a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Whether two jobs (claims or bookings: kind, memory_gb, exclusive) cannot hold the machine together.
+    An exclusive job shares the machine with nothing."""
+    if a.get("exclusive") or b.get("exclusive"):
+        return True
+    return a["kind"] == b["kind"] or not home.cpu_beside_model or a["memory_gb"] + b["memory_gb"] > home.claimable_gb
+
+
+# ---------------------------------------------------------------- the scheduler
+
+def claim_rank(home: Home, claim: Claim, bookings: dict[str, Booking], now: float) -> int:
+    if claim.get("owner_request"):
+        return RANK_OWNER_REQUEST
+    booking = bookings.get(claim.get("booking") or "")
+    if booking and active_window(booking, now):
+        return RANK_BOOKING
+    return RANK_PROJECT_BASE + home.priority.get(claim["project"], home.priority["default"])
+
+
+def placement(home: Home, claim: Claim, running: list[Claim], ahead: list[Claim], bookings: dict[str, Booking],
+              now: float) -> tuple[str, str]:
+    """What to do with a waiting claim, given what runs and who waits ahead: ('grant', ''), ('refuse', why),
+    ('wait', why) when a running or queued claim is in its way, or ('hold', why) when only the clock or free
+    memory is. Only 'wait' can ask a running job to yield."""
+    mine = bookings.get(claim["booking"]) if claim.get("booking") else None
+    if claim.get("booking"):
+        if mine is None:
+            return "refuse", f"booking {claim['booking']} no longer exists"
+        if not active_window(mine, now):
+            coming = next_reserved(mine, now, BOOKING_CONFLICT_HORIZON_S)
+            if coming is None:
+                return "refuse", f"booking {claim['booking']} has lapsed or ended"
+            return "hold", f"its booked window opens at {clock(coming[0])}"
+    for other in running:
+        if conflicts(home, claim, {**other, "memory_gb": 0}):
+            return "wait", (f"the running {other['kind']} job ({other['project']}: {other['purpose']}) ends, "
+                            f"expected {clock(other['granted_at'] + other['expect_s'])}")
+    claimed = sum(other["memory_gb"] for other in running)
+    if claimed + claim["memory_gb"] > home.claimable_gb:
+        return "wait", f"memory is released ({gb(claimed)} of {gb(home.claimable_gb)} claimed)"
+    for other in ahead:
+        if conflicts(home, claim, other):
+            return "wait", f"claim {other['id']} ahead of it in the queue has run"
+    until = now + claim["expect_s"]
+    for booking_id, booking in bookings.items():
+        if booking_id == claim.get("booking"):
+            continue
+        if not conflicts(home, claim, booking):
+            continue
+        reserved = next_reserved(booking, now, claim["expect_s"])
+        if reserved is None or reserved[0] >= until:
+            continue
+        out_by = now + (claim["checkpoint_every_s"] or 0) + home.yield_grace
+        if claim["checkpoint_every_s"] is None or out_by > reserved[0]:
+            return "refuse", (f"it would run into booking {booking_id} ({booking['project']}: {booking['purpose']}, "
+                              f"{clock(reserved[0])} to {clock(reserved[1])}); shorten --expect, checkpoint often "
+                              f"enough to be out by then, or start after the booking")
+    need = (home.free_exclusive if claim.get("exclusive")
+            else home.free_large if claim["memory_gb"] > home.large_above_gb else home.free_small)
+    free = free_memory_percent()
+    if free < need:
+        return "hold", f"free memory reaches {need}% (now {free}%)"
+    return "grant", ""
+
+
+def schedule(home: Home) -> None:
+    """Reap dead claims, lapse unclaimed bookings, grant what fits, and request yields. Caller holds the lock."""
+    now = time.time()
+    claims, bookings = home.claims(), home.bookings()
+    for result in home.results_dir.glob("*.json"):
+        if result.stat().st_mtime < now - RESULT_KEEP_S:
+            result.unlink()
+
+    procs: Procs | None = None
+    for claim_id, claim in list(claims.items()):
+        if home.holder_alive(claim_id):
+            continue
+        killed: list[int] = []
+        if claim["status"] == "running":  # a job never runs on without its guard
+            procs = procs or all_processes()
+            killed = sorted(job_pids(claim, procs, trust_group=False))
+            signal_pids(set(killed), signal.SIGKILL)
+        home.log("stale_claim_reaped", **summary(claim), status=claim["status"], killed_pids=killed)
+        home.remove_claim(claim_id)
+        del claims[claim_id]
+
+    bookings_changed = False
+    for booking_id, booking in list(bookings.items()):
+        window = active_window(booking, now)
+        used = any(c.get("booking") == booking_id for c in claims.values())
+        if window and now > window[0] + home.booking_lapse and booking.get("consumed_start") != window[0] and not used:
+            booking["lapsed_start"] = window[0]
+            home.log("booking_lapsed", booking=booking_id, project=booking["project"], window_start=clock(window[0]))
+            bookings_changed = True
+        if booking["repeat"] == "once" and not occurrences(booking, now, BOOKING_CONFLICT_HORIZON_S):
+            del bookings[booking_id]
+            bookings_changed = True
+
+    running = [c for c in claims.values() if c["status"] == "running"]
+    waiting = sorted((c for c in claims.values() if c["status"] == "waiting" and not c.get("refused")),
+                     key=lambda c: (claim_rank(home, c, bookings, now), c["requested_at"]))
+    blocked: list[Claim] = []
+    for claim in waiting:
+        verdict, why = placement(home, claim, running, blocked, bookings, now)
+        if verdict == "grant":
+            claim.update(status="running", granted_at=now, rank=claim_rank(home, claim, bookings, now), waiting_for="")
+            running.append(claim)
+            if claim.get("booking"):
+                window = active_window(bookings[claim["booking"]], now)
+                assert window is not None
+                bookings[claim["booking"]]["consumed_start"] = window[0]
+                bookings_changed = True
+            home.log("granted", **summary(claim), waited_s=round(now - claim["requested_at"], 1))
+            home.save_claim(claim)
+        elif verdict == "refuse":
+            claim["refused"] = why
+            home.save_claim(claim)
+        else:
+            if not why.startswith("its booked window"):  # a claim waiting for its window holds nobody back
+                blocked.append(claim)
+            if (claim.get("waiting_for"), claim.get("blocked_by_claim")) != (why, verdict == "wait"):
+                claim.update(waiting_for=why, blocked_by_claim=verdict == "wait")
+                home.save_claim(claim)
+
+    claimed = sum(c["memory_gb"] for c in running)
+    # Only a claim that stays in the queue can make a holder yield: a --no-wait probe leaves in this same pass.
+    blocked = [w for w in blocked if not w.get("no_wait")]
+    blocked_ids = {w["id"] for w in blocked if w["blocked_by_claim"]}
+    for holder in running:
+        if holder.get("yield_requested_at") and not holder.get("deadline_missed"):
+            if holder["yield_for"] in blocked_ids:
+                continue
+            home.log("yield_cancelled", **summary(holder), waiting_claim=holder["yield_for"],
+                     reason="the waiting claim is gone or no longer held back")
+            for key in ("yield_requested_at", "yield_deadline", "yield_for"):
+                holder.pop(key)
+            home.save_claim(holder)
+        if holder.get("yield_requested_at"):
+            continue
+        overdue = now > holder["granted_at"] + holder["expect_s"]
+        if holder["checkpoint_every_s"] is None:
+            # A --no-yield job is never asked to yield, whoever waits: its --expect only plans, and running past
+            # it is reported, not stopped. Its guard stops it at its --limit.
+            if overdue and not holder.get("overdue_logged"):
+                holder["overdue_logged"] = True
+                home.log("overdue", **summary(holder), expected_end=clock(holder["granted_at"] + holder["expect_s"]),
+                         limit_at=clock(holder["granted_at"] + holder["limit_s"]))
+                home.save_claim(holder)
+            continue
+        behind = [w for w in blocked if w["blocked_by_claim"] and (
+            conflicts(home, {**w, "memory_gb": 0}, {**holder, "memory_gb": 0})
+            or w["memory_gb"] + claimed > home.claimable_gb)]
+        cause = next((w for w in behind if overdue or claim_rank(home, w, bookings, now) < holder["rank"]), None)
+        if cause is None:
+            continue
+        grace = holder["checkpoint_every_s"] + home.yield_grace
+        holder.update(yield_requested_at=now, yield_deadline=now + grace, yield_for=cause["id"])
+        home.log("yield_requested", **summary(holder), waiting_claim=cause["id"], deadline=clock(now + grace),
+                 reason="overdue" if overdue else "higher priority waiting")
+        home.save_claim(holder)
+
+    if bookings_changed:
+        home.save_bookings(bookings)
+
+
+# ---------------------------------------------------------------- the guard
+
+Peaks = tuple[float, float]  # (footprint, resident) in GB, the largest sums of the job's tree the guard sampled
+
+
+def guard(home: Home, claim_id: str, child: subprocess.Popen[bytes] | None,
+          interrupted: list[int]) -> tuple[str, int, Peaks, int]:
+    """Hold the claim until its job ends, measuring it and enforcing the claim. Returns (outcome, exit code,
+    peaks, how many unreadable pids were tolerated). The job is killed when its summed footprint or its summed
+    resident size passes the cap plus the margin. The caller holds the claim's flock for the whole call;
+    ``interrupted`` collects signals the caller's handlers caught (a `run` passes them on to its job). A
+    ``--children-only`` claim ends once its root has exited, or once the guard has stopped the root's
+    descendants; the root itself is never signalled unless the tree cannot be listed at all."""
+    with home.locked():
+        claim = home.claim(claim_id)
+    assert claim is not None
+    limit = (claim["memory_gb"] + home.kill_margin_gb) * GB
+    peak = peak_resident = saved_peak = 0
+    outcome, forced = "", 0
+    term_sent_at: float | None = None
+    root_kill_at = 0.0
+    stopped: set[int] = set()  # the descendants as they stood when the guard stopped the job
+    next_schedule = 0.0
+    unreadable: dict[int, float] = {}  # pid -> when it was first seen alive but unreadable (EPERM)
+    tolerated: set[int] = set()
+
+    def peaks() -> Peaks:
+        return peak / GB, peak_resident / GB
+
+    while True:
+        began = time.monotonic()
+        alive = True
+        try:
+            procs = all_processes()
+            alive = root_alive(claim, procs)
+            pids = job_pids(claim, procs, trust_group=child is not None)
+            sizes = measure_job(pids, claim["job_pid"], unreadable, tolerated, home.unreadable_grace,
+                                time.monotonic())
+            total, resident = sum(s[0] for s in sizes.values()), sum(s[1] for s in sizes.values())
+            claim["members"] = sorted([pid, procs[pid][2]] for pid in pids)  # the tree stays the tree
+        except OSError as error:  # a job that cannot be measured is not left running unguarded
+            outcome, forced = "killed_unmeasured", EXIT_KILLED_MEMORY
+            home_note = f"{type(error).__name__}: {error}"
+            with home.locked():
+                home.log("unmeasurable", **summary(claim), error=home_note[:200])
+            pids, sizes, total, resident, alive = set(), {}, 0, 0, False
+            try:  # the tree cannot be listed, so kill what is known: the run group, or the claimed process
+                if child is not None:
+                    os.killpg(child.pid, signal.SIGKILL)
+                else:
+                    os.kill(claim["job_pid"], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        peak, peak_resident = max(peak, total), max(peak_resident, resident)
+        root = claim["job_pid"]
+        if (total > limit or resident > limit) and not outcome:
+            outcome, forced = "killed_over_memory", EXIT_KILLED_MEMORY
+            write_stop(home, claim_id, outcome, forced, peaks())
+            root_kill_at = time.time() + home.memory_kill_grace
+            stopped = pids - {root}
+            if max(sizes.get(root, (0, 0))) <= limit:  # a top process itself over the limit gets no grace
+                signal_pids(pids & {root}, signal.SIGTERM)
+        if outcome == "killed_over_memory":
+            # The work below the top process, as it stood at the stop, is killed at once. The top process gets
+            # memory_kill_grace to record why (COMPUTE_STOP_FILE) and may run small commands meanwhile (such as
+            # `compute release`); if it or anything new pushes the tree past the limit again, all of it is killed.
+            signal_pids(pids & stopped, signal.SIGKILL)
+            newer = pids - stopped
+            again = sum(max(sizes[pid]) for pid in newer) > limit
+            if root in pids and (again or time.time() > root_kill_at):
+                signal_pids(newer, signal.SIGKILL)
+        if interrupted and not outcome:
+            outcome, forced = "interrupted", 128 + interrupted[0]
+            stopped = pids - {root}
+            signal_pids(pids, signal.SIGTERM)
+            term_sent_at = time.time()
+        if term_sent_at is not None and time.time() > term_sent_at + home.terminate_wait:
+            signal_pids(pids & (stopped | {root}), signal.SIGKILL)
+
+        if child is not None:
+            code = child.poll()
+            if code is not None:  # the slot is free only when the whole job is gone, stragglers included
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                signal_pids(pids | job_pids(claim, all_processes(), trust_group=True), signal.SIGKILL)
+                exit_code = forced or (128 - code if code < 0 else code)
+                return outcome or "ended", exit_code, peaks(), len(tolerated)
+        elif not alive:
+            return outcome or "ended", forced, peaks(), len(tolerated)
+        elif claim.get("children_only") and outcome and not pids & stopped:
+            return outcome, forced, peaks(), len(tolerated)  # the work it stopped is gone; the root runs on
+
+        if time.monotonic() >= next_schedule:
+            next_schedule = time.monotonic() + SCHEDULE_S
+            with home.locked():
+                schedule(home)
+                latest = home.claim(claim_id)
+                if latest is None:
+                    raise RuntimeError(f"claim {claim_id} vanished from the state folder while its guard held it")
+                seen, saved_members = claim.get("members", []), latest.get("members", [])
+                claim = latest
+                claim["members"] = seen
+                if peak > saved_peak * 1.02 or seen != saved_members:  # members let a reaper find the tree too
+                    claim["peak_gb"] = round(peak / GB, 2)
+                    saved_peak = peak
+                    home.save_claim(claim)
+                if claim.get("release_requested") and child is None:  # a stop already made is still reported
+                    return outcome or "released", forced, peaks(), len(tolerated)
+                if claim["checkpoint_every_s"] is None and time.time() > claim["granted_at"] + claim["limit_s"] \
+                        and not outcome:
+                    outcome, forced = "killed_past_limit", EXIT_KILLED_LIMIT
+                    write_stop(home, claim_id, outcome, forced, peaks())
+                    home.log("limit_reached", **summary(claim), limit=show_duration(claim["limit_s"]))
+                    stopped = pids - {root}
+                    signal_pids(pids, signal.SIGTERM)
+                    term_sent_at = time.time()
+                deadline = claim.get("yield_deadline")
+                if deadline and time.time() > deadline and not outcome and not claim.get("deadline_missed"):
+                    claim["deadline_missed"] = True
+                    home.save_claim(claim)
+                    if home.stop_on_missed_yield:
+                        outcome, forced = "killed_missed_yield", EXIT_KILLED_YIELD
+                        write_stop(home, claim_id, outcome, forced, peaks())
+                        stopped = pids - {root}
+                        signal_pids(pids, signal.SIGTERM)
+                        term_sent_at = time.time()
+                    else:
+                        home.log("yield_deadline_missed", **summary(claim))
+        time.sleep(max(0.0, SAMPLE_S - (time.monotonic() - began)))
+
+
+def outcome_record(claim_id: str, outcome: str, exit_code: int, peaks: Peaks) -> dict[str, Any]:
+    return {"claim": claim_id, "outcome": outcome, "exit_code": exit_code, "peak_gb": round(peaks[0], 2),
+            "peak_resident_gb": round(peaks[1], 2)}
+
+
+def write_stop(home: Home, claim_id: str, outcome: str, exit_code: int, peaks: Peaks) -> None:
+    """Tell the job why it is being stopped, before it is signalled: state/stops/<claim>.json, the path its
+    COMPUTE_STOP_FILE names. Only the claim's guard writes it."""
+    home._write(home.stops_dir / f"{claim_id}.json", outcome_record(claim_id, outcome, exit_code, peaks))
+
+
+def finish(home: Home, claim_id: str, outcome: str, exit_code: int, peaks: Peaks, unreadable: int) -> None:
+    """Log how the claim ended (with ``unreadable_pids``, when any were tolerated) and remove it. A `claim` keeps
+    its outcome in state/results/ for `release`."""
+    with home.locked():
+        claim = home.claim(claim_id)
+        assert claim is not None
+        record = outcome_record(claim_id, outcome, exit_code, peaks)
+        home.log(outcome, **summary(claim), exit_code=exit_code, peak_gb=record["peak_gb"],
+                 peak_resident_gb=record["peak_resident_gb"], ran_s=round(time.time() - claim["granted_at"], 1),
+                 yielded=bool(claim.get("yield_requested_at")),
+                 **({"unreadable_pids": unreadable} if unreadable else {}))
+        if claim["mode"] == "claim":
+            home.results_dir.mkdir(exist_ok=True)
+            home._write(home.results_dir / f"{claim_id}.json", record)
+        home.remove_claim(claim_id)
+        schedule(home)
+
+
+# ---------------------------------------------------------------- commands
+
+def fail(code: int, message: str) -> NoReturn:
+    print(f"compute: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def request(home: Home, args: argparse.Namespace, mode: str, job_pid: int | None,
+            job_start: str | None) -> tuple[str, int]:
+    """Check the request, queue it, and wait for the grant. Returns (claim id, held claim-lock descriptor);
+    exits with EXIT_REFUSED or EXIT_BUSY otherwise."""
+    expect = parse_duration(args.expect)
+    checkpoint = parse_duration(args.checkpoint_every) if args.checkpoint_every else None
+    if checkpoint is None and not args.limit:
+        fail(EXIT_USAGE, "--no-yield needs --limit: the hard stop, past --expect, at which the guard stops the job")
+    if checkpoint is not None and args.limit:
+        fail(EXIT_USAGE, "--limit is only for a --no-yield job; a job that checkpoints yields instead")
+    limit = parse_duration(args.limit) if args.limit else None
+    if limit is not None and limit < expect:
+        fail(EXIT_USAGE, f"--limit {args.limit} is shorter than --expect {args.expect}")
+    wait_s = parse_duration(args.wait) if args.wait else None
+    claim: Claim = {
+        "id": "c-" + secrets.token_hex(3), "mode": mode, "status": "waiting", "agent": args.agent,
+        "project": args.project, "purpose": args.purpose, "kind": args.kind, "memory_gb": args.memory_gb,
+        "expect_s": expect, "checkpoint_every_s": checkpoint, "limit_s": limit, "booking": args.booking,
+        "owner_request": args.owner_request, "approved_by": args.approved_by, "requested_at": time.time(),
+        "job_pid": job_pid, "job_start": job_start, "exclusive": args.exclusive,
+        "children_only": getattr(args, "children_only", False),
+        "no_wait": args.no_wait,  # a probe: answered at once, so it never asks a running job to yield
+    }
+    with home.locked():
+        try:
+            if args.exclusive:
+                if not 0 < args.memory_gb <= home.exclusive_largest_gb:
+                    raise Refused(f"--memory-gb {args.memory_gb:g} is outside 0 to {home.exclusive_largest_gb:g} GB, "
+                                  "the largest exclusive claim")
+                if not (args.owner_request and args.booking):
+                    raise Refused("an --exclusive claim needs --owner-request with the owner's words for this run and "
+                                  "--booking for an --exclusive booked window")
+                if not home.bookings().get(args.booking, {}).get("exclusive"):
+                    raise Refused(f"booking {args.booking} is not an --exclusive booking")
+            elif not 0 < args.memory_gb <= home.largest_gb:
+                raise Refused(f"--memory-gb {args.memory_gb:g} is outside 0 to {home.largest_gb:g} GB, the largest "
+                              f"single claim on this {home.machine_gb:g} GB Mac; a larger job needs an --exclusive "
+                              f"claim of up to {home.exclusive_largest_gb:g} GB (README)")
+            if home.approval_required and args.memory_gb > home.approval_above_gb and not args.approved_by:
+                raise Refused(f"a claim above {home.approval_above_gb:g} GB needs --approved-by")
+            booking = home.bookings().get(args.booking) if args.booking else None
+            if args.booking:
+                if booking is None:
+                    raise Refused(f"there is no booking {args.booking}")
+                if (booking["project"], booking["kind"]) != (args.project, args.kind):
+                    raise Refused(f"booking {args.booking} is for {booking['project']} ({booking['kind']})")
+                if bool(booking.get("exclusive")) != args.exclusive:
+                    raise Refused(f"booking {args.booking} is {'' if booking.get('exclusive') else 'not '}exclusive; "
+                                  "the claim must match it")
+                if args.memory_gb > booking["memory_gb"] or expect > booking["duration_s"]:
+                    raise Refused(f"booking {args.booking} reserves {gb(booking['memory_gb'])} for "
+                                  f"{show_duration(booking['duration_s'])}; this claim asks for more")
+            if limit is not None:
+                longest = home.no_yield_limit.get(args.project, home.no_yield_limit["default"])
+                if booking is not None:  # a booked window may be longer than the project's usual limit
+                    longest = max(longest, booking["duration_s"])
+                if limit > longest:
+                    raise Refused(f"--limit {args.limit} is longer than {show_duration(longest)}, the longest for a "
+                                  f"--no-yield job of {args.project}{' or its booking' if booking else ''} "
+                                  "(rules.toml [no_yield_limit]); book a longer window, or --checkpoint-every")
+        except Refused as refusal:
+            home.log("refused", **summary(claim), reason=str(refusal))
+            fail(EXIT_REFUSED, f"refused: {refusal}")
+        home.save_claim(claim)
+        lock_fd = home.open_claim_lock(claim["id"])
+        home.log("requested", **summary(claim), expect=args.expect,
+                 yields=f"no, limit {args.limit}" if checkpoint is None else f"every {args.checkpoint_every}",
+                 exclusive=args.exclusive,
+                 **({"owner_request": args.owner_request} if args.owner_request else {}),
+                 **({"approved_by": args.approved_by} if args.approved_by else {}))
+
+    give_up_at = time.time() + wait_s if wait_s is not None else None
+    announced = ""
+    try:
+        while True:
+            with home.locked():
+                schedule(home)
+                latest = home.claim(claim["id"])
+                assert latest is not None
+                if latest["status"] == "running":
+                    return claim["id"], lock_fd
+                out_of_time = args.no_wait or (give_up_at is not None and time.time() > give_up_at)
+                if latest.get("refused") or out_of_time:
+                    reason = latest.get("refused") or f"waiting until {latest.get('waiting_for')}"
+                    home.log("refused" if latest.get("refused") else "busy", **summary(claim), reason=reason)
+                    home.remove_claim(claim["id"])
+                    os.close(lock_fd)
+                    if latest.get("refused"):
+                        fail(EXIT_REFUSED, f"refused: {reason}")
+                    fail(EXIT_BUSY, f"busy: {reason}")
+            if latest.get("waiting_for") and latest["waiting_for"] != announced:
+                announced = latest["waiting_for"]
+                print(f"compute: claim {claim['id']} waiting until {announced}", file=sys.stderr, flush=True)
+            time.sleep(WAIT_POLL_S)
+    except KeyboardInterrupt:
+        with home.locked():
+            home.log("withdrawn", **summary(claim))
+            home.remove_claim(claim["id"])
+        raise
+
+
+def command_run(home: Home, args: argparse.Namespace) -> int:
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        fail(EXIT_USAGE, "run needs a command after --")
+    result_file = Path(args.result_file).resolve() if args.result_file else None
+    grant_file = Path(args.grant_file).resolve() if args.grant_file else None
+    for flag, path in (("--result-file", result_file), ("--grant-file", grant_file)):
+        if path is not None and not path.parent.is_dir():
+            fail(EXIT_USAGE, f"{flag} folder does not exist: {path.parent}")
+    claim_id, lock_fd = request(home, args, "run", None, None)
+    # From here an interrupt is recorded, not raised, so the job is never started or left without its guard.
+    interrupted: list[int] = []
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda number, _frame: interrupted.append(number))
+    if grant_file is not None:  # the caller learns of the grant before its command starts
+        try:
+            temporary = grant_file.with_name(grant_file.name + ".tmp")
+            temporary.write_text(json.dumps({"claim": claim_id, "granted_at": time.time()}) + "\n")
+            os.replace(temporary, grant_file)
+        except OSError as error:
+            with home.locked():
+                home.log("could_not_start", claim=claim_id, error=f"--grant-file: {error}")
+                home.remove_claim(claim_id)
+            fail(EXIT_USAGE, f"could not write --grant-file {grant_file}: {error}")
+    try:
+        child = subprocess.Popen(command, start_new_session=True, env={
+            **os.environ, "COMPUTE_CLAIM": claim_id, "COMPUTE_STOP_FILE": str(home.stops_dir / f"{claim_id}.json")})
+    except OSError as error:
+        with home.locked():
+            home.log("could_not_start", claim=claim_id, error=str(error))
+            home.remove_claim(claim_id)
+        fail(127, f"could not start {command[0]!r}: {error}")
+    try:
+        with home.locked():
+            claim = home.claim(claim_id)
+            assert claim is not None
+            claim.update(job_pid=child.pid, job_start=all_processes().get(child.pid, (0, 0, "", ""))[2])
+            home.save_claim(claim)
+        outcome, code, peaks, unreadable = guard(home, claim_id, child, interrupted)
+    except BaseException:
+        try:  # the guard is failing: never leave the job running without it
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        raise
+    finish(home, claim_id, outcome, code, peaks, unreadable)
+    os.close(lock_fd)
+    peak = peaks[0]
+    if result_file is not None:
+        record = outcome_record(claim_id, outcome, code, peaks)
+        try:
+            temporary = result_file.with_name(result_file.name + ".tmp")
+            temporary.write_text(json.dumps(record) + "\n")
+            os.replace(temporary, result_file)
+        except OSError as error:  # the job's own exit code still stands; say loudly that the record is missing
+            print(f"compute: could not write --result-file {result_file}: {error}", file=sys.stderr)
+    if outcome != "ended":
+        print(f"compute: claim {claim_id} {outcome.replace('_', ' ')} (peak {peak:.2f} GB, cap "
+              f"{args.memory_gb:g} GB)", file=sys.stderr)
+    return code
+
+
+def command_claim(home: Home, args: argparse.Namespace) -> int:
+    start = all_processes().get(args.pid, (0, 0, "", ""))[2]
+    if not start:
+        fail(EXIT_USAGE, f"--pid {args.pid} is not a running process of this user")
+    claim_id, lock_fd = request(home, args, "claim", args.pid, start)
+    errors = open(home.state / "guard-errors.log", "a")
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "guard-existing", claim_id, str(lock_fd)],
+                     pass_fds=(lock_fd,), start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=errors)
+    print(claim_id)
+    return 0
+
+
+def command_guard_existing(home: Home, args: argparse.Namespace) -> int:
+    outcome, code, peaks, unreadable = guard(home, args.claim, None, [])
+    finish(home, args.claim, outcome, code, peaks, unreadable)
+    return 0
+
+
+def ended_claim(home: Home, claim_id: str) -> int | None:
+    """For a `claim` that is gone: print how it ended and return the matching exit code (OUTCOME_EXIT), or
+    None when nothing is recorded (it was reaped, or never existed). Caller holds the lock."""
+    path = home.results_dir / f"{claim_id}.json"
+    if not path.exists():
+        return None
+    record = json.loads(path.read_text())
+    path.unlink()
+    print(json.dumps(record))
+    return OUTCOME_EXIT[record["outcome"]]
+
+
+def command_release(home: Home, args: argparse.Namespace) -> int:
+    """End a `claim`. Prints how it ended as JSON (outcome, exit_code, peak_gb, peak_resident_gb) and exits 0
+    for a normal release, or 70/71 when the guard had already stopped its job."""
+    with home.locked():
+        schedule(home)
+        claim = home.claim(args.claim)
+        if claim is None:
+            code = ended_claim(home, args.claim)
+            if code is None:
+                fail(EXIT_USAGE, f"there is no live claim {args.claim} and no record of how it ended")
+            return code
+        if claim["mode"] == "run":
+            fail(EXIT_USAGE, f"claim {args.claim} belongs to a `compute run` command and ends when that command ends")
+        claim["release_requested"] = True
+        home.save_claim(claim)
+    give_up_at = time.time() + RELEASE_TIMEOUT_S
+    while time.time() < give_up_at:  # the guard releases within SCHEDULE_S
+        with home.locked():
+            schedule(home)  # also reaps the claim if its guard has died
+            if home.claim(args.claim) is None:
+                code = ended_claim(home, args.claim)
+                if code is None:
+                    fail(EXIT_USAGE, f"claim {args.claim} was reaped (its guard died) before it could be released")
+                return code
+        time.sleep(0.1)
+    fail(1, f"claim {args.claim} was not released within {RELEASE_TIMEOUT_S:g} s; its guard is alive but not "
+            f"responding (see {home.state / 'guard-errors.log'})")
+
+
+def command_should_yield(home: Home, args: argparse.Namespace) -> int:
+    with home.locked():
+        schedule(home)
+        claim = home.claim(args.claim)
+    if claim is None:
+        fail(EXIT_USAGE, f"there is no live claim {args.claim}")
+    if claim.get("yield_requested_at"):
+        print(f"yield: claim {claim['yield_for']} is waiting; release by {clock(claim['yield_deadline'])}")
+        return 0
+    print("no yield requested")
+    return 1
+
+
+def command_book(home: Home, args: argparse.Namespace) -> int:
+    now = time.time()
+    start = parse_start(args.start, now)
+    booking: Booking = {
+        "agent": args.agent, "project": args.project, "purpose": args.purpose, "kind": args.kind,
+        "memory_gb": args.memory_gb, "start": start.isoformat(timespec="seconds"),
+        "duration_s": parse_duration(args.duration), "repeat": args.repeat, "exclusive": args.exclusive,
+    }
+    with home.locked():
+        schedule(home)
+        bookings = home.bookings()
+        try:
+            largest = home.exclusive_largest_gb if args.exclusive else home.largest_gb
+            if not 0 < args.memory_gb <= largest:
+                raise Refused(f"--memory-gb {args.memory_gb:g} is outside 0 to {largest:g} GB"
+                              + ("" if args.exclusive else "; a larger job needs an --exclusive booking"))
+            if start.timestamp() + booking["duration_s"] <= now:
+                raise Refused("the window is already over")
+            period = {"once": None, "daily": 86400, "weekly": 7 * 86400}[args.repeat]
+            if period is not None and booking["duration_s"] >= period:
+                raise Refused(f"a {args.repeat} window must be shorter than its repeat period")
+            mine = occurrences(booking, now, BOOKING_CONFLICT_HORIZON_S)
+            for other_id, other in bookings.items():
+                if not conflicts(home, booking, other):
+                    continue
+                for a_start, a_end in mine:
+                    for b_start, b_end in occurrences(other, now, BOOKING_CONFLICT_HORIZON_S):
+                        if a_start < b_end and b_start < a_end:
+                            raise Refused(f"it overlaps booking {other_id} ({other['project']}: {other['purpose']}, "
+                                          f"{clock(b_start)} to {clock(b_end)})")
+        except Refused as refusal:
+            home.log("booking_refused", project=args.project, purpose=args.purpose, reason=str(refusal))
+            fail(EXIT_REFUSED, f"refused: {refusal}")
+        booking_id = "b-" + secrets.token_hex(2)
+        bookings[booking_id] = booking
+        home.save_bookings(bookings)
+        home.log("booked", booking=booking_id, **booking)
+    print(booking_id)
+    return 0
+
+
+def command_unbook(home: Home, args: argparse.Namespace) -> int:
+    with home.locked():
+        bookings = home.bookings()
+        if args.booking not in bookings:
+            fail(EXIT_USAGE, f"there is no booking {args.booking}")
+        removed = bookings.pop(args.booking)
+        home.save_bookings(bookings)
+        home.log("unbooked", booking=args.booking, project=removed["project"], purpose=removed["purpose"])
+    return 0
+
+
+def booking_lines(home: Home, bookings: dict[str, Booking], now: float, horizon: float) -> list[tuple[float, str]]:
+    lines: list[tuple[float, str]] = []
+    for booking_id, booking in bookings.items():
+        for start, end in occurrences(booking, now, horizon):
+            state = ("  (lapsed: not claimed)" if booking.get("lapsed_start") == start
+                     else "  (claimed)" if booking.get("consumed_start") == start else "")
+            repeat = "" if booking["repeat"] == "once" else f"  repeats {booking['repeat']}"
+            what = (f"{booking['kind']:<5} {booking['project']}  {booking['purpose']}  cap {gb(booking['memory_gb'])}"
+                    + ("  EXCLUSIVE" if booking.get("exclusive") else ""))
+            lines.append((start, f"  {clock(start)} to {clock(end)}  {what}  [{booking_id}]{repeat}{state}"))
+    return sorted(lines)
+
+
+def waiting_lines(claims: dict[str, Claim], now: float) -> list[str]:
+    lines: list[str] = []
+    waiting = sorted((c for c in claims.values() if c["status"] == "waiting"), key=lambda c: c["requested_at"])
+    for number, claim in enumerate(waiting, 1):
+        what = (f"{claim['kind']:<5} {claim['project']}  {claim['purpose']}  cap {gb(claim['memory_gb'])}"
+                + ("  EXCLUSIVE" if claim.get("exclusive") else ""))
+        lines.append(f"  {number}. {what}  expects {show_duration(claim['expect_s'])}  "
+                     f"waiting {show_duration(now - claim['requested_at'])}  [{claim['id']}]")
+        lines.append(f"       {claim['agent']}; starts when: {claim.get('waiting_for') or 'the next scheduling pass'}")
+    return lines
+
+
+def command_status(home: Home, _args: argparse.Namespace) -> int:
+    with home.locked():
+        schedule(home)
+        claims, bookings = home.claims(), home.bookings()
+    now, procs = time.time(), all_processes()
+    free = free_memory_percent()
+    print(f"Compute on this machine    {datetime.now():%a %d %b %H:%M}    memory free {free}% "
+          f"(about {home.machine_gb * free / 100:.1f} of {home.machine_gb:g} GB); "
+          f"{gb(home.claimable_gb)} can be claimed\n")
+    print("RUNNING")
+    claimed_pids: set[int] = set()
+    for kind in ("model", "cpu"):
+        holders = [c for c in claims.values() if c["status"] == "running" and c["kind"] == kind]
+        if not holders:
+            print(f"  {kind:<5} (free)")
+        for claim in holders:
+            pids = job_pids(claim, procs, trust_group=False)
+            claimed_pids |= pids
+            using = sum(footprint(pid, strict=False) for pid in pids) / GB
+            yields = (f"no-yield, stopped at its limit {clock(claim['granted_at'] + claim['limit_s'])}"
+                      if claim["checkpoint_every_s"] is None
+                      else f"checkpoints every {show_duration(claim['checkpoint_every_s'])}")
+            print(f"  {kind:<5} {claim['project']}  {claim['purpose']}  cap {gb(claim['memory_gb'])}  "
+                  f"{'EXCLUSIVE  ' if claim.get('exclusive') else ''}"
+                  f"now {using:.1f} GB (peak {max(using, claim.get('peak_gb', 0)):.1f})  [{claim['id']}]")
+            print(f"        {claim['agent']}; started {clock(claim['granted_at'])}, expects "
+                  f"{show_duration(claim['expect_s'])}, {yields}")
+            if now > claim["granted_at"] + claim["expect_s"]:
+                print(f"        OVERDUE by {show_duration(now - claim['granted_at'] - claim['expect_s'])}")
+            if claim.get("yield_requested_at"):
+                late = "  DEADLINE MISSED" if claim.get("deadline_missed") else ""
+                print(f"        yield requested for {claim['yield_for']}; must release by "
+                      f"{clock(claim['yield_deadline'])}{late}")
+    print("\nWAITING")
+    print("\n".join(waiting_lines(claims, now)) or "  (nobody)")
+    print("\nBOOKED (next 24 hours; `compute plan` shows more)")
+    print("\n".join(line for _, line in booking_lines(home, bookings, now, 86400)) or "  (nothing)")
+    groups: dict[int, int] = {}
+    for pid, (_, pgid, _, _) in procs.items():
+        if pid not in claimed_pids:
+            groups[pgid] = groups.get(pgid, 0) + footprint(pid, strict=False)
+    heavy = sorted(((size, pgid) for pgid, size in groups.items() if size > home.unclaimed_gb * GB), reverse=True)
+    if heavy:
+        print(f"\nNOT UNDER A CLAIM (process groups over {gb(home.unclaimed_gb)}; reported, never stopped)")
+        for size, pgid in heavy:
+            print(f"  pid {pgid}  {procs.get(pgid, (0, 0, '', '(leader gone)'))[3]}  {size / GB:.1f} GB")
+    return 0
+
+
+def command_reap(home: Home, args: argparse.Namespace) -> int:
+    """One quiet scheduling pass, run by the reaper launchd agent every minute; what it does goes to the ledger."""
+    with home.locked():
+        schedule(home)
+    if args.heartbeat:
+        Path(args.heartbeat).touch()
+    return 0
+
+
+def command_plan(home: Home, args: argparse.Namespace) -> int:
+    with home.locked():
+        schedule(home)
+        claims, bookings = home.claims(), home.bookings()
+    now = time.time()
+    print(f"Compute plan for the next {args.days} days, as of {datetime.now():%a %d %b %H:%M}\n")
+    print("NOW")
+    running = [c for c in claims.values() if c["status"] == "running"]
+    for claim in running:
+        print(f"  {claim['kind']:<5} {claim['project']}  {claim['purpose']}  cap {gb(claim['memory_gb'])}  until about "
+              f"{clock(claim['granted_at'] + claim['expect_s'])}  [{claim['id']}]")
+    if not running:
+        print("  (nothing running)")
+    print("\nQUEUE")
+    print("\n".join(waiting_lines(claims, now)) or "  (nobody)")
+    print("\nBOOKED WINDOWS")
+    print("\n".join(line for _, line in booking_lines(home, bookings, now, args.days * 86400)) or "  (nothing)")
+    return 0
+
+
+def command_log(home: Home, args: argparse.Namespace) -> int:
+    path = home.state / "ledger.jsonl"
+    since = (datetime.now() - timedelta(seconds=parse_duration(args.since))).isoformat() if args.since else ""
+    for line in path.read_text().splitlines() if path.exists() else []:
+        entry = json.loads(line)
+        if entry["at"] >= since:
+            at, event = entry.pop("at"), entry.pop("event")
+            print(f"{at}  {event:<20} " + "  ".join(f"{key}={value}" for key, value in entry.items()))
+    return 0
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        fail(EXIT_USAGE, message)
+
+
+def build_parser() -> Parser:
+    parser = Parser(prog="compute", description="Machine-wide compute scheduler. See README.md beside this file.")
+    commands = parser.add_subparsers(dest="name", required=True, parser_class=Parser)
+
+    job = Parser(add_help=False)
+    job.add_argument("--agent", required=True, help="harness and session, e.g. antigravity/trait-probe")
+    job.add_argument("--project", required=True)
+    job.add_argument("--purpose", required=True)
+    job.add_argument("--kind", required=True, choices=("model", "cpu"),
+                     help="model: loads a model or uses MPS/MLX. cpu: test suite, build, bulk decode")
+    job.add_argument("--memory-gb", required=True, type=float,
+                     help="the job's cap; it is killed past this plus the margin")
+
+    claim = Parser(add_help=False, parents=[job])
+    claim.add_argument("--expect", required=True, help="expected duration, e.g. 45m")
+    yields = claim.add_mutually_exclusive_group(required=True)
+    yields.add_argument("--checkpoint-every", help="how often the job reaches a safe stopping point, e.g. 30m")
+    yields.add_argument("--no-yield", action="store_true",
+                        help="never asked to yield; runs past --expect if it must, and is stopped only at --limit")
+    claim.add_argument("--limit", help=f"with --no-yield (required): hard stop, e.g. 6h; past it the guard stops the "
+                                       f"job and it exits {EXIT_KILLED_LIMIT}")
+    waits = claim.add_mutually_exclusive_group()
+    waits.add_argument("--no-wait", action="store_true", help=f"exit {EXIT_BUSY} instead of queueing")
+    waits.add_argument("--wait", help=f"queue for at most this long, then exit {EXIT_BUSY}")
+    claim.add_argument("--booking", help="use this booked window")
+    claim.add_argument("--owner-request", help="the owner's own words asking for this job now; puts it first in the queue")
+    claim.add_argument("--exclusive", action="store_true",
+                       help="nothing else runs beside it; up to exclusive_claim.largest_gb; needs --owner-request "
+                            "and an --exclusive --booking")
+    claim.add_argument("--approved-by", help="who approved a large claim, when rules.toml requires it")
+
+    run = commands.add_parser("run", parents=[claim], help="wait for a grant, run a command under a guard")
+    run.add_argument("--result-file", help="write outcome, exit code and peak memory here as JSON when the job ends")
+    run.add_argument("--grant-file", help="write the claim id here as JSON once granted, before the command starts")
+    run.add_argument("command", nargs=argparse.REMAINDER)
+    run.set_defaults(handler=command_run)
+    existing = commands.add_parser("claim", parents=[claim], help="guard a process that is already running")
+    existing.add_argument("--pid", required=True, type=int)
+    existing.add_argument("--children-only", action="store_true",
+                          help="measure and stop only the process's descendants, never the process itself")
+    existing.set_defaults(handler=command_claim)
+    hidden = commands.add_parser("guard-existing")  # started by `claim`; not for callers
+    hidden.add_argument("claim")
+    hidden.add_argument("lock_fd", type=int)
+    hidden.set_defaults(handler=command_guard_existing)
+    for name, handler, text in (("release", command_release, "end a claim made with `claim`"),
+                                ("should-yield", command_should_yield, "exit 0 when this claim must yield")):
+        sub = commands.add_parser(name, help=text)
+        sub.add_argument("claim")
+        sub.set_defaults(handler=handler)
+    book = commands.add_parser("book", parents=[job], help="reserve a window")
+    book.add_argument("--start", required=True, help="+30m, HH:MM, or 'YYYY-MM-DD HH:MM' (local time)")
+    book.add_argument("--duration", required=True)
+    book.add_argument("--repeat", choices=("once", "daily", "weekly"), default="once")
+    book.add_argument("--exclusive", action="store_true", help="reserve the whole machine for an --exclusive claim")
+    book.set_defaults(handler=command_book)
+    unbook = commands.add_parser("unbook", help="remove a booking")
+    unbook.add_argument("booking")
+    unbook.set_defaults(handler=command_unbook)
+    commands.add_parser("status", help="running, waiting, booked, memory").set_defaults(handler=command_status)
+    reap = commands.add_parser("reap", help="one silent scheduling pass: reap dead claims, lapse bookings, grant")
+    reap.add_argument("--heartbeat", help="touch this file after the pass, so a health check can see the reaper runs")
+    reap.set_defaults(handler=command_reap)
+    plan = commands.add_parser("plan", help="booked windows and the queue")
+    plan.add_argument("--days", type=int, default=7)
+    plan.set_defaults(handler=command_plan)
+    log = commands.add_parser("log", help="the ledger")
+    log.add_argument("--since", help="only the last duration, e.g. 12h")
+    log.set_defaults(handler=command_log)
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        return int(args.handler(Home(), args))
+    except ValueError as error:
+        fail(EXIT_USAGE, str(error))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

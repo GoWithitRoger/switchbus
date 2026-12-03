@@ -1,0 +1,806 @@
+#!/usr/bin/env python3
+"""Machine-wide message bus for the AI agents on one machine: one append-only log and one read cursor per agent.
+
+Every append to ``log/messages.jsonl`` and every cursor change happens under an exclusive flock on
+``bus.lock``. A ``wait`` is alive only while it holds an flock on ``waiters/<pid>.json``; the kernel drops
+that lock when the process dies, so a killed waiter leaves nothing that blocks the next one.
+Design and rules: README.md beside this file.
+
+State lives in ~/.agents/bus. AGENT_BUS_HOME points the command at another folder holding log/,
+cursors/ and waiters/ (the tests use it).
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import tempfile
+import time
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, NoReturn
+
+EXIT_USAGE = 64
+EXIT_CORRUPT = 65  # the log holds a line that is not a valid message
+EXIT_REFUSED = 69  # the request can never be accepted as asked (for example a replyTo that does not exist)
+EXIT_BUSY = 75  # `wait` ran out of time with nothing to deliver
+
+POLL_S = 1.0  # how often a waiting `wait` checks the log's size and mtime
+SUBJECT_MAX = 200  # characters
+BODY_MAX = 8000  # characters
+NAME_PATTERN = re.compile(r"[a-z0-9-]+/[a-z0-9-]+")  # harness/role
+ID_PATTERN = re.compile(r"m-[0-9a-f]{6}")
+ALL = "all"
+REQUIRED = ("id", "at", "from", "to", "kind", "subject")
+KINDS = ("ping", "ask", "result", "handoff")
+REFS_MAX = 8  # paths per message
+PRESENCE = ("hello", "bye")  # records of an agent arriving or leaving; never delivered
+LABEL = "label"  # a record attaching a display title, session id or app to an agent; never delivered
+LABEL_FIELDS = ("title", "session", "app")  # what hello and label can carry
+TITLE_MAX = 200  # characters
+STATE = "state"  # a record of what an agent is doing or needing now; never delivered
+STATES = ("working", "idle", "blocked", "needs-user")
+QUIET = (LABEL, STATE)  # record kinds that are bookkeeping, not messages
+SLUG_PATTERN = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")  # project names
+PROJECT_PREFIX = "project:"
+ACTIVE_DEFAULT = "24h"  # `agents` hides agents not seen within this long
+
+Message = dict[str, Any]  # one line of messages.jsonl
+
+
+def fail(code: int, message: str) -> NoReturn:
+    print(f"bus: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- parsing and formatting
+
+def parse_duration(text: str) -> float:
+    """'90s', '30m', '2h', '1h30m', '0.5s' -> seconds. Raises ValueError on anything else."""
+    parts = re.findall(r"(\d+(?:\.\d+)?)([smhd])", text)
+    if not parts or "".join(n + u for n, u in parts) != text:
+        raise ValueError(f"not a duration (use forms like 90s, 30m, 2h, 1h30m): {text!r}")
+    return sum(float(n) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[u] for n, u in parts)
+
+
+def parse_since(text: str, now: datetime) -> datetime:
+    """A duration back from now ('12h') or an ISO 8601 time (naive times are UTC). Raises ValueError."""
+    if re.fullmatch(r"[\d.smhd]+", text) and not re.fullmatch(r"\d+", text):
+        return now - timedelta(seconds=parse_duration(text))
+    try:
+        at = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"not a time (use 12h or an ISO 8601 time like 2026-11-27T09:00:00Z): {text!r}") from None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def stamp(at: datetime) -> str:
+    return at.strftime("%Y-%m-%dT%H:%M:%S.") + f"{at.microsecond // 1000:03d}Z"
+
+
+def check_name(name: str) -> str:
+    if not NAME_PATTERN.fullmatch(name):
+        raise ValueError(f"not an agent name (harness/role: lowercase letters, digits, hyphens, one slash): {name!r}")
+    return name
+
+
+def say(message: Message) -> None:
+    print(json.dumps(message, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
+# ---------------------------------------------------------------- state
+
+class Home:
+    """The folder holding log/, cursors/ and waiters/. CONSTRAINT: change state only inside ``with home.locked()``."""
+
+    def __init__(self) -> None:
+        self.root = Path(os.environ.get("AGENT_BUS_HOME") or Path.home() / ".agents" / "bus")
+        self.log_dir = self.root / "log"
+        self.log_path = self.log_dir / "messages.jsonl"
+        self.cursor_dir = self.root / "cursors"
+        self.waiter_dir = self.root / "waiters"
+        self.lock_path = self.root / "bus.lock"
+        for folder in (self.root, self.log_dir, self.cursor_dir, self.waiter_dir):
+            folder.mkdir(mode=0o700, exist_ok=True)
+
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[None]:
+        descriptor = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
+
+    def read_log(self) -> list[Message]:
+        """Every message, oldest first. Exits 65 naming the line when any line is not a valid message,
+        including a last line cut off before its newline. CONSTRAINT: caller holds the lock."""
+        try:
+            raw = self.log_path.read_bytes()
+        except FileNotFoundError:
+            return []
+        messages: list[Message] = []
+        lines = raw.split(b"\n")
+        if lines[-1] == b"":
+            lines.pop()
+        elif raw:
+            fail(EXIT_CORRUPT, f"{self.log_path}: line {len(lines)} is cut off (no newline at the end of the log); "
+                               "nothing was skipped, fix or move the file")
+        for number, line in enumerate(lines, 1):
+            try:
+                message = json.loads(line)
+                if not isinstance(message, dict) or any(key not in message for key in REQUIRED):
+                    raise ValueError(f"missing one of {', '.join(REQUIRED)}")
+            except ValueError as error:
+                fail(EXIT_CORRUPT, f"{self.log_path}: line {number} is not a valid message ({error}); "
+                                   "nothing was skipped, fix or move the file")
+            messages.append(message)
+        return messages
+
+    def append(self, message: Message) -> None:
+        """One write of one line, fsynced. CONSTRAINT: caller holds the lock."""
+        line = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        created = not self.log_path.exists()
+        descriptor = os.open(self.log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            written = os.write(descriptor, line)
+            if written != len(line):
+                fail(EXIT_CORRUPT, f"short write to {self.log_path} ({written} of {len(line)} bytes); check the last line")
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if created:
+            sync_folder(self.log_dir)
+
+    def cursor_path(self, agent: str) -> Path:
+        return self.cursor_dir / (agent.replace("/", "__") + ".json")
+
+    def cursor(self, agent: str) -> dict[str, Any]:
+        try:
+            return json.loads(self.cursor_path(agent).read_text())
+        except FileNotFoundError:
+            return {"agent": agent, "read": [], "lastReadAt": None}
+        except ValueError as error:
+            fail(EXIT_CORRUPT, f"{self.cursor_path(agent)} is not valid JSON ({error}); move it aside to reset")
+
+    def mark_read(self, agent: str, ids: list[str]) -> None:
+        """CONSTRAINT: caller holds the lock."""
+        cursor = self.cursor(agent)
+        cursor["read"] = sorted(set(cursor["read"]) | set(ids))
+        cursor["lastReadAt"] = stamp(now_utc())
+        self.save_cursor(agent, cursor)
+
+    def touch_wait(self, agent: str) -> None:
+        """Record that `agent` is waiting now. CONSTRAINT: caller holds the lock."""
+        cursor = self.cursor(agent)
+        cursor["lastWaitAt"] = stamp(now_utc())
+        self.save_cursor(agent, cursor)
+
+    def save_cursor(self, agent: str, cursor: dict[str, Any]) -> None:
+        """Atomic: temp file, fsync, rename. CONSTRAINT: caller holds the lock."""
+        handle, temp = tempfile.mkstemp(dir=self.cursor_dir, prefix=".tmp-")
+        try:
+            with os.fdopen(handle, "w") as out:
+                json.dump(cursor, out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.chmod(temp, 0o600)
+            os.replace(temp, self.cursor_path(agent))
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temp)
+            raise
+        sync_folder(self.cursor_dir)
+
+    def live_waiters(self) -> list[dict[str, Any]]:
+        """Waiters whose process still holds its flock; removes the files of dead ones."""
+        alive: list[dict[str, Any]] = []
+        for path in sorted(self.waiter_dir.glob("*.json")):
+            try:
+                descriptor = os.open(path, os.O_RDWR)
+            except FileNotFoundError:
+                continue
+            try:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    with contextlib.suppress(ValueError):
+                        alive.append(json.loads(path.read_text()))
+                    continue
+                with contextlib.suppress(FileNotFoundError):
+                    path.unlink()  # nobody holds it: the waiter died without cleaning up
+            finally:
+                os.close(descriptor)
+        return alive
+
+
+def sync_folder(folder: Path) -> None:
+    descriptor = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def addressed_to(message: Message, agent: str) -> bool:
+    """A message is for `agent` when named, or sent to all by someone else."""
+    if message["from"] == agent or message["kind"] in PRESENCE or message["kind"] in QUIET:
+        return False
+    return agent in message["to"] or ALL in message["to"]
+
+
+def unread_for(messages: list[Message], cursor: dict[str, Any], agent: str) -> list[Message]:
+    seen = set(cursor["read"])
+    return [m for m in messages if addressed_to(m, agent) and m["id"] not in seen]
+
+
+WAKE_TERMS = ("named", "solo", "all", "reply", "mention") + tuple("kind:" + k for k in KINDS)
+WAKE_ENV = "AGENT_BUS_WAKE"
+
+
+def parse_wake(spec: str | None) -> list[str] | None:
+    """A --wake list such as "solo,kind:ask,kind:handoff,all,reply"; None means every message wakes."""
+    if spec is None or not spec.strip():
+        return None
+    terms = [part.strip() for part in spec.split(",") if part.strip()]
+    bad = [term for term in terms if term not in WAKE_TERMS]
+    if bad:
+        raise ValueError(f"--wake: unknown term(s) {', '.join(bad)}; use any of {', '.join(WAKE_TERMS)}")
+    return terms
+
+
+def wakes(message: Message, agent: str, terms: list[str], sent_by_agent: set[str]) -> bool:
+    """True when `message` (already addressed to `agent`) matches any --wake term.
+    named: agent is in `to` by name. solo: agent is the only name in `to`. all: sent to all.
+    reply: replies to a message the agent sent. mention: subject names the agent or its role.
+    kind:K: the message's kind is K."""
+    to = message["to"]
+    role = agent.split("/", 1)[1]
+    for term in terms:
+        if term == "named" and agent in to:
+            return True
+        if term == "solo" and to == [agent]:
+            return True
+        if term == "all" and ALL in to:
+            return True
+        if term == "reply" and message.get("replyTo") in sent_by_agent:
+            return True
+        if term == "mention" and (agent in message["subject"] or role in message["subject"]):
+            return True
+        if term.startswith("kind:") and message["kind"] == term[5:]:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- commands
+
+def command_send(home: Home, args: argparse.Namespace) -> int:
+    sender = check_name(args.sender)
+    recipients = [part for part in args.to.split(",") if part]
+    if not recipients:
+        raise ValueError("--to needs at least one agent name, project:SLUG or 'all'")
+    if any(part == ALL or part.startswith(PROJECT_PREFIX) for part in recipients) and len(recipients) > 1:
+        raise ValueError("--to all and --to project:SLUG cannot be combined with other names")
+    target_project = None
+    if recipients[0].startswith(PROJECT_PREFIX):
+        target_project = check_slug(recipients[0][len(PROJECT_PREFIX):])
+    else:
+        for name in recipients:
+            if name != ALL:
+                check_name(name)
+    recipients = list(dict.fromkeys(recipients))
+    project = check_slug(args.project) if args.project else None
+    if not args.subject.strip() or "\n" in args.subject or "\r" in args.subject:
+        raise ValueError("--subject is required and must be one line")
+    if len(args.subject) > SUBJECT_MAX:
+        raise ValueError(f"--subject is {len(args.subject)} characters; the limit is {SUBJECT_MAX}")
+    if args.body is not None and args.body_file is not None:
+        raise ValueError("give --body or --body-file, not both")
+    body = args.body
+    if args.body_file is not None:
+        try:
+            body = Path(args.body_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            raise ValueError(f"cannot read --body-file: {error}") from None
+    if body is not None and len(body) > BODY_MAX:
+        raise ValueError(f"body is {len(body)} characters; the limit is {BODY_MAX}; put the detail in a file and use --ref")
+    if len(args.ref) > REFS_MAX:
+        raise ValueError(f"{len(args.ref)} --ref paths; the limit is {REFS_MAX}")
+    for path in args.ref:
+        if not os.path.isabs(path):
+            raise ValueError(f"--ref must be an absolute path: {path!r}")
+    with home.locked():
+        messages = home.read_log()
+        known = {m["id"] for m in messages}
+        if args.reply_to is not None and args.reply_to not in known:
+            fail(EXIT_REFUSED, f"--reply-to {args.reply_to}: no such message")
+        if target_project is not None:
+            recipients = [name for name in project_members(messages, target_project) if name != sender]
+            if not recipients:
+                fail(EXIT_REFUSED, f"no agent other than you has said hello for project {target_project}; "
+                                   "see `bus agents`")
+        message_id = new_id(known)
+        message: Message = {"id": message_id, "at": stamp(now_utc()), "from": sender, "to": recipients,
+                            "kind": args.kind, "subject": args.subject}
+        if target_project is not None:
+            message["toProject"] = target_project
+        if project:
+            message["project"] = project
+        if body:
+            message["body"] = body
+        if args.ref:
+            message["refs"] = args.ref
+        if args.reply_to is not None:
+            message["replyTo"] = args.reply_to
+        home.append(message)
+    print(message_id)
+    if not args.quiet:
+        for note in send_warnings(home, message):
+            print(f"bus: note: {note}", file=sys.stderr)
+    return 0
+
+
+def deliver(messages: list[Message]) -> None:
+    """Write one JSON line per message to stdout. Exits 1 on a failed write (closed pipe, full disk)."""
+    data = b"".join(json.dumps(m, ensure_ascii=False, separators=(",", ":")).encode() + b"\n" for m in messages)
+    try:
+        sys.stdout.flush()
+        view = memoryview(data)
+        while view:
+            view = view[os.write(sys.stdout.fileno(), view):]
+    except OSError as error:
+        fail(1, f"could not write the messages to stdout ({error}); they stay unread")
+
+
+def new_id(known: set[str]) -> str:
+    message_id = "m-" + secrets.token_hex(3)
+    while message_id in known:
+        message_id = "m-" + secrets.token_hex(3)
+    return message_id
+
+
+def check_slug(text: str) -> str:
+    if not SLUG_PATTERN.fullmatch(text):
+        raise ValueError(f"not a project name (lowercase letters, digits, hyphens; like my-project): {text!r}")
+    return text
+
+
+def latest_presence(messages: list[Message]) -> dict[str, Message]:
+    """The newest hello or bye record of each agent."""
+    latest: dict[str, Message] = {}
+    for message in messages:
+        if message["kind"] in PRESENCE:
+            latest[message["from"]] = message
+    return latest
+
+
+def hello_projects(record: Message) -> list[str]:
+    """Every project a hello names: its main one first, then any others it follows."""
+    return record.get("projects") or ([record["project"]] if record.get("project") else [])
+
+
+def project_members(messages: list[Message], slug: str) -> list[str]:
+    """Agents whose latest presence record is a hello naming this project."""
+    return [name for name, record in latest_presence(messages).items()
+            if record["kind"] == "hello" and slug in hello_projects(record)]
+
+
+def command_presence(home: Home, args: argparse.Namespace) -> int:
+    agent = check_name(args.agent)
+    hello = args.command == "hello"
+    with home.locked():
+        known = {m["id"] for m in home.read_log()}
+        message: Message = {"id": new_id(known), "at": stamp(now_utc()), "from": agent, "to": [],
+                            "kind": args.command, "subject": f"{agent} {args.command}"}
+        if hello:
+            if not args.doing.strip() or "\n" in args.doing or len(args.doing) > SUBJECT_MAX:
+                raise ValueError(f"--doing is required, one line, at most {SUBJECT_MAX} characters")
+            slugs = [check_slug(part.strip()) for part in args.project.split(",")]
+            if len(set(slugs)) != len(slugs):
+                raise ValueError("--project names the same project twice")
+            message["project"] = slugs[0]
+            if len(slugs) > 1:
+                message["projects"] = slugs
+            message["doing"] = args.doing
+            message.update(label_fields(args))
+        home.append(message)
+    print(message["id"])
+    return 0
+
+
+def label_fields(args: argparse.Namespace) -> dict[str, str]:
+    """The --title/--session/--app values given, checked: one line each, at most TITLE_MAX characters."""
+    fields: dict[str, str] = {}
+    for key in LABEL_FIELDS:
+        value = getattr(args, key, None)
+        if value is None:
+            continue
+        if not value.strip() or "\n" in value or "\r" in value or len(value) > TITLE_MAX:
+            raise ValueError(f"--{key} must be one non-empty line of at most {TITLE_MAX} characters")
+        fields[key] = value.strip()
+    started_by = getattr(args, "started_by", None)
+    if started_by is not None:
+        fields["startedBy"] = check_name(started_by.strip())
+    return fields
+
+
+def command_label(home: Home, args: argparse.Namespace) -> int:
+    """Attach a display title, session id or app to an agent (yourself, or one you looked up)."""
+    agent = check_name(args.agent)
+    by = check_name(args.by)
+    fields = label_fields(args)
+    if not fields:
+        raise ValueError("give at least one of --title, --session, --app, --started-by")
+    with home.locked():
+        known = {m["id"] for m in home.read_log()}
+        message: Message = {"id": new_id(known), "at": stamp(now_utc()), "from": by, "to": [], "kind": LABEL,
+                            "subject": f"{agent} label", "agent": agent, **fields}
+        home.append(message)
+    print(message["id"])
+    return 0
+
+
+def command_state(home: Home, args: argparse.Namespace) -> int:
+    """Record what an agent is doing or needing now; `needs-user` marks work waiting on the user."""
+    agent = check_name(args.agent)
+    note = (args.note or "").strip()
+    if "\n" in note or "\r" in note or len(note) > SUBJECT_MAX:
+        raise ValueError(f"--note must be one line of at most {SUBJECT_MAX} characters")
+    with home.locked():
+        known = {m["id"] for m in home.read_log()}
+        message: Message = {"id": new_id(known), "at": stamp(now_utc()), "from": agent, "to": [], "kind": STATE,
+                            "subject": f"{agent} {args.state}", "state": args.state}
+        if note:
+            message["note"] = note
+        home.append(message)
+    print(message["id"])
+    return 0
+
+
+def send_warnings(home: Home, message: Message) -> list[str]:
+    """Plain-language notes for the sender about recipients who will not see this message soon."""
+    notes: list[str] = []
+    named = [name for name in message["to"] if name != ALL]
+    if not named:
+        return notes
+    with home.locked():
+        messages = home.read_log()
+        agents = derive_agents(home, messages)
+        waiters = home.live_waiters()
+    sent_by: dict[str, set[str]] = {}
+    for m in messages:
+        sent_by.setdefault(m["from"], set()).add(m["id"])
+    for name in named:
+        mine = [w for w in waiters if w.get("agent") == name]
+        info = agents.get(name, {})
+        if not mine:
+            seen = info.get("lastSeen") or "never"
+            notes.append(f"{name} is not listening now (last seen {seen}); it sees this only when it next waits "
+                         "or reads its inbox")
+            continue
+        filters = [w.get("wake") for w in mine]
+        if all(f is not None for f in filters) and not any(wakes(message, name, f, sent_by.get(name, set()))
+                                                           for f in filters):
+            notes.append(f"{name} is listening with --wake {','.join(filters[0])}, which this message does not "
+                         "match; it goes to its backlog (address it alone, or use --kind ask or handoff, to wake it)")
+        if info.get("state") == "blocked":
+            notes.append(f"{name} says it is blocked: {info.get('stateNote') or '(no note)'}")
+    return notes
+
+
+def command_wait(home: Home, args: argparse.Namespace) -> int:
+    agent = check_name(args.agent)
+    wake_terms = parse_wake(args.wake if args.wake is not None else os.environ.get(WAKE_ENV))
+    timeout = parse_duration(args.timeout) if args.timeout else None
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    waiter_path = home.waiter_dir / f"{os.getpid()}.json"
+    with home.locked():
+        home.touch_wait(agent)
+    descriptor = os.open(waiter_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        os.write(descriptor, json.dumps({"agent": agent, "pid": os.getpid(), "since": stamp(now_utc()),
+                                         "wake": wake_terms}).encode())
+        seen: tuple[int, int] | None = None
+        while True:
+            try:
+                info = home.log_path.stat()
+                signature: tuple[int, int] | None = (info.st_size, info.st_mtime_ns)
+            except FileNotFoundError:
+                signature = None
+            if signature != seen:
+                seen = signature
+                # The lock is held while printing so a second waiter for this agent cannot print the same
+                # messages; the cursor moves only after every line is written, so a failed write leaves them
+                # unread (at-least-once delivery).
+                with home.locked():
+                    messages = home.read_log()
+                    unread = unread_for(messages, home.cursor(agent), agent)
+                    if wake_terms is not None:
+                        # Non-matching messages stay unread (backlog for `inbox --unread --mark-read`)
+                        # and do not wake this waiter.
+                        mine = {m["id"] for m in messages if m["from"] == agent}
+                        unread = [m for m in unread if wakes(m, agent, wake_terms, mine)]
+                    if unread:
+                        deliver(unread)
+                        home.mark_read(agent, [m["id"] for m in unread])
+                        return 0
+            if deadline is not None and time.monotonic() >= deadline:
+                return EXIT_BUSY
+            step = POLL_S if deadline is None else min(POLL_S, max(0.0, deadline - time.monotonic()))
+            time.sleep(step)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            waiter_path.unlink()
+        os.close(descriptor)
+
+
+def command_inbox(home: Home, args: argparse.Namespace) -> int:
+    agent = check_name(args.agent)
+    since = parse_since(args.since, now_utc()) if args.since else None
+    if args.limit is not None and args.limit < 1:
+        raise ValueError("--limit must be at least 1")
+    with home.locked():
+        messages = home.read_log()
+        cursor = home.cursor(agent)
+        chosen = unread_for(messages, cursor, agent) if args.unread else [m for m in messages if addressed_to(m, agent)]
+        if args.project:
+            chosen = [m for m in chosen if m.get("project") == args.project]
+        if since is not None:
+            chosen = [m for m in chosen if datetime.fromisoformat(m["at"]) >= since]
+        if args.limit is not None:
+            chosen = chosen[:args.limit]
+        if args.mark_read and chosen:
+            home.mark_read(agent, [m["id"] for m in chosen])
+    for message in chosen:
+        say(message)
+    return 0
+
+
+def command_thread(home: Home, args: argparse.Namespace) -> int:
+    with home.locked():
+        messages = home.read_log()
+    if not any(m["id"] == args.id for m in messages):
+        fail(EXIT_REFUSED, f"{args.id}: no such message")
+    members = {args.id}
+    grew = True
+    while grew:  # replies can sit anywhere after their parent; repeat until nothing new links in
+        grew = False
+        for message in messages:
+            if message.get("replyTo") in members and message["id"] not in members:
+                members.add(message["id"])
+                grew = True
+    for message in messages:
+        if message["id"] in members:
+            say(message)
+    return 0
+
+
+def derive_agents(home: Home, messages: list[Message]) -> dict[str, dict[str, Any]]:
+    """Everything known about each agent, from the log, the cursors and the live waiters.
+    CONSTRAINT: caller holds the lock."""
+    agents: dict[str, dict[str, Any]] = {}
+
+    def entry(name: str) -> dict[str, Any]:
+        return agents.setdefault(name, {"agent": name, "project": None, "projects": [], "doing": None, "present": None,
+                                        "title": None, "session": None, "app": None, "labelBy": None,
+                                        "startedBy": None, "state": None, "stateNote": None, "stateAt": None,
+                                        "lastHello": None, "lastSent": None, "lastWait": None, "lastRead": None,
+                                        "waiting": False, "unread": 0})
+
+    for message in messages:
+        if message["kind"] == STATE:
+            entry(message["from"]).update(state=message.get("state"), stateNote=message.get("note"),
+                                          stateAt=message["at"])
+            continue
+        if message["kind"] in PRESENCE or message["kind"] == LABEL:
+            target = message.get("agent", message["from"]) if message["kind"] == LABEL else message["from"]
+            info = entry(target)
+            if message["kind"] == "hello" or message["kind"] == LABEL:
+                given = {key: message[key] for key in (*LABEL_FIELDS, "startedBy") if message.get(key)}
+                if given:  # the newest record carrying a field wins, field by field
+                    info.update(given)
+                    info["labelBy"] = message["from"]
+        else:
+            entry(message["from"])["lastSent"] = message["at"]
+        for name in message["to"]:
+            if name != ALL:
+                entry(name)
+    for name, record in latest_presence(messages).items():
+        agents[name]["present"] = record["kind"] == "hello"
+        hellos = [m for m in messages if m["from"] == name and m["kind"] == "hello"]
+        if hellos:
+            agents[name].update(project=hellos[-1]["project"], projects=hello_projects(hellos[-1]),
+                                doing=hellos[-1]["doing"], lastHello=hellos[-1]["at"])
+    for path in sorted(home.cursor_dir.glob("*.json")):
+        cursor = json.loads(path.read_text())
+        entry(cursor["agent"]).update(lastRead=cursor["lastReadAt"], lastWait=cursor.get("lastWaitAt"))
+    for waiter in home.live_waiters():
+        entry(waiter["agent"])["waiting"] = True
+    for name, info in agents.items():
+        info["unread"] = len(unread_for(messages, home.cursor(name), name))
+        info["lastSeen"] = max((info[k] for k in ("lastHello", "lastSent", "lastWait", "lastRead") if info[k]),
+                               default=None)
+    return agents
+
+
+CLAUDE_SESSIONS_DIR = Path.home() / "Library/Application Support/Claude/claude-code-sessions"
+ANTIGRAVITY_DB = Path.home() / ".gemini/antigravity/conversation_summaries.db"
+
+
+def live_title(app: str | None, session: str | None) -> str | None:
+    """The title the app shows now for this session, read from the app's own records; None when unknown.
+    Read-only and best-effort: any error means "unknown", never a failure. Paths can be overridden with
+    AGENT_BUS_CLAUDE_SESSIONS and AGENT_BUS_ANTIGRAVITY_DB (the tests use them)."""
+    if not app or not session:
+        return None
+    try:
+        if app == "claude-desktop":
+            folder = Path(os.environ.get("AGENT_BUS_CLAUDE_SESSIONS") or CLAUDE_SESSIONS_DIR)
+            for path in folder.glob(f"*/*/{session}.json"):
+                title = json.loads(path.read_text()).get("title")
+                return title or None
+        elif app == "antigravity":
+            db = Path(os.environ.get("AGENT_BUS_ANTIGRAVITY_DB") or ANTIGRAVITY_DB)
+            if db.exists():
+                connection = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
+                try:
+                    row = connection.execute("select title from conversation_summaries where conversation_id = ?",
+                                             (session,)).fetchone()
+                finally:
+                    connection.close()
+                return row[0] if row and row[0] else None
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    return None
+
+
+def command_agents(home: Home, args: argparse.Namespace) -> int:
+    cutoff = stamp(now_utc() - timedelta(seconds=parse_duration(args.active)))
+    with home.locked():
+        agents = derive_agents(home, home.read_log())
+    for name in sorted(agents):
+        info = agents[name]
+        if args.project and args.project not in info["projects"]:
+            continue
+        if args.state and info.get("state") != args.state:
+            continue
+        if not args.all and not info["waiting"] and not (info["lastSeen"] and info["lastSeen"] >= cutoff):
+            continue
+        current = live_title(info.get("app"), info.get("session"))
+        info["titleSource"] = None
+        if current:
+            info["title"], info["titleSource"] = current, "live"  # what the user sees now in the app
+        elif info.get("title"):
+            info["titleSource"] = "recorded"  # from the newest hello or label; the app could not be read
+        say(info)
+    return 0
+
+
+def command_status(home: Home, args: argparse.Namespace) -> int:
+    with home.locked():
+        messages = home.read_log()
+        agents = derive_agents(home, messages)
+        waiters = home.live_waiters()
+    messages = [m for m in messages if m["kind"] not in PRESENCE and m["kind"] not in QUIET]
+    size = home.log_path.stat().st_size if home.log_path.exists() else 0
+    print(f"log: {home.log_path} ({size} bytes)")
+    print(f"messages: {len(messages)}; agents: {len(agents)}; unread: {sum(a['unread'] for a in agents.values())}")
+    if waiters:
+        print("waiting now:")
+        for waiter in waiters:
+            print(f"  {waiter['agent']}  pid {waiter['pid']}  since {waiter['since']}")
+    else:
+        print("waiting now: none")
+    return 0
+
+
+# ---------------------------------------------------------------- command line
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        fail(EXIT_USAGE, message)
+
+
+def build_parser() -> Parser:
+    parser = Parser(prog="bus", description="Machine-wide message bus for agents. See README.md beside this file.")
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
+
+    send = commands.add_parser("send", help="append a message; prints its id")
+    send.add_argument("--from", dest="sender", required=True, help="your harness/role name")
+    send.add_argument("--to", required=True,
+                      help="harness/role[,harness/role...], project:SLUG (agents whose latest hello names it), or all")
+    send.add_argument("--project", help="project slug the message concerns; omit for machine-wide matters")
+    send.add_argument("--subject", required=True, help=f"one line, up to {SUBJECT_MAX} characters")
+    send.add_argument("--body", help=f"up to {BODY_MAX} characters")
+    send.add_argument("--body-file", help="read the body from this file")
+    send.add_argument("--kind", choices=KINDS, default="ping")
+    send.add_argument("--ref", action="append", default=[],
+                      help=f"absolute path of a file the message points to; repeat up to {REFS_MAX} times")
+    send.add_argument("--reply-to", help="id of the message this answers; it must exist")
+    send.add_argument("--quiet", action="store_true",
+                      help="do not print notes about recipients who are not listening or will not be woken")
+    send.set_defaults(handler=command_send)
+
+    wait = commands.add_parser("wait", help="block until a message arrives; print every unread one, then mark them read")
+    wait.add_argument("--for", dest="agent", required=True)
+    wait.add_argument("--timeout", help="30s, 10m, 2h; exit 75 when it runs out (default: wait indefinitely)")
+    wait.add_argument("--wake", help="only these messages wake the waiter (comma list of "
+                      + ", ".join(WAKE_TERMS) + "); others stay unread as backlog. "
+                      f"Default: ${WAKE_ENV} if set, else every message")
+    wait.set_defaults(handler=command_wait)
+
+    inbox = commands.add_parser("inbox", help="list messages for an agent; does not mark read")
+    inbox.add_argument("--for", dest="agent", required=True)
+    inbox.add_argument("--unread", action="store_true")
+    inbox.add_argument("--project", help="only messages carrying this project")
+    inbox.add_argument("--since", help="12h, or an ISO 8601 time")
+    inbox.add_argument("--limit", type=int, help="the oldest N")
+    inbox.add_argument("--mark-read", action="store_true", help="mark the listed messages read")
+    inbox.set_defaults(handler=command_inbox)
+
+    thread = commands.add_parser("thread", help="a message and every reply to it, oldest first")
+    thread.add_argument("id")
+    thread.set_defaults(handler=command_thread)
+
+    agents = commands.add_parser("agents", help="who is here: project, doing, last seen, waiting now, unread")
+    agents.add_argument("--project", help="only agents whose latest hello names this project")
+    agents.add_argument("--active", default=ACTIVE_DEFAULT, help=f"hide agents not seen within this long (default {ACTIVE_DEFAULT})")
+    agents.add_argument("--all", action="store_true", help="show every agent ever seen")
+    agents.add_argument("--state", choices=STATES, help="only agents whose latest state is this (e.g. needs-user)")
+    agents.set_defaults(handler=command_agents)
+
+    hello = commands.add_parser("hello", help="announce yourself: your project and what you are doing; prints the id")
+    hello.add_argument("--as", dest="agent", required=True)
+    hello.add_argument("--project", required=True, help="short slug, like my-project; add others you work with after a comma (main one first)")
+    hello.add_argument("--doing", required=True, help="one line")
+    hello.set_defaults(handler=command_presence)
+    for key, text in (("title", "the display title a person sees for this session or thread (the app's sidebar name)"),
+                      ("session", "the app's own session or conversation id"),
+                      ("app", "which app runs this agent, e.g. claude-desktop, claude-cli, antigravity, codex")):
+        hello.add_argument(f"--{key}", help=text)
+    hello.add_argument("--started-by", help="the agent that started this session (harness/role), if any")
+
+    label = commands.add_parser("label", help="attach a display title, session id or app to an agent; prints the id")
+    label.add_argument("--agent", required=True, help="the agent being labelled (yourself or another)")
+    label.add_argument("--by", required=True, help="your own harness/role name")
+    for key in LABEL_FIELDS:
+        label.add_argument(f"--{key}")
+    label.add_argument("--started-by")
+    label.set_defaults(handler=command_label)
+
+    state = commands.add_parser("state", help="record what you are doing or needing now; prints the id")
+    state.add_argument("--as", dest="agent", required=True)
+    state.add_argument("--state", required=True, choices=STATES)
+    state.add_argument("--note", help=f"one line, up to {SUBJECT_MAX} characters: what you are blocked on or need")
+    state.set_defaults(handler=command_state)
+    bye = commands.add_parser("bye", help="announce that you are leaving")
+    bye.add_argument("--as", dest="agent", required=True)
+    bye.set_defaults(handler=command_presence)
+    commands.add_parser("status", help="totals, log path and size, agents blocked in wait").set_defaults(
+        handler=command_status)
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        return int(args.handler(Home(), args))
+    except ValueError as error:
+        fail(EXIT_USAGE, str(error))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
