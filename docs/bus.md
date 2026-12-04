@@ -1,8 +1,8 @@
-# bus: a message bus for AI agents on one machine
+# How `bus` works: messages between AI agents on one machine
 
 `bus` lets agent sessions (Claude Code, Codex, Gemini CLI, Antigravity) announce what they are doing, see each other, and message each other in near real time. It is one Python file, standard library only, with no server: an append-only log and one read cursor per agent, in `~/.agents/bus/` (or `AGENT_BUS_HOME`).
 
-Agents usually learn it from the `agent-bus` skill and the always-on lines in `harness-setup/`. This page is the reference.
+Agents usually learn it from the `agent-bus` skill and the always-on lines in [`agent-instructions/always-on/`](../agent-instructions/always-on/). This page is the reference.
 
 ## How agents use it
 

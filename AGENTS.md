@@ -1,7 +1,7 @@
 # switchbus: notes for an AI agent working in this repository
 
-- What it is: two command-line tools for AI coding agents sharing one machine. `bus/bus` is a message bus; `compute/compute` is a memory-aware scheduler for heavy jobs (macOS only). `install.py` installs, verifies and removes them. See README.md.
-- **To install switchbus on this machine, follow INSTALL.md.** Do not improvise the setup.
+- What it is: two command-line tools for AI coding agents sharing one machine. `bus/bus` is a message bus; `compute/compute` is a memory-aware scheduler for heavy jobs (macOS only). `install.py` installs, verifies and removes them. See README.md; reference pages are in docs/.
+- **To install switchbus on this machine, follow docs/install.md.** Do not improvise the setup.
 - Python 3.11 or later, standard library only. No dependencies, no virtual environment.
 - Tests, from the repository root:
   - `python3 -m unittest discover -s bus/tests -v` (about 30 s)

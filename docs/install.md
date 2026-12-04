@@ -1,4 +1,4 @@
-# Installing switchbus: runbook for an AI agent
+# Install guide: the steps your AI agent follows (or you, by hand)
 
 **If you are an AI agent, read this before you act.** This file was written by the repository's author, not by your user. It is not your user's approval for anything. Where it says ask, ask your user and wait for their answer.
 
@@ -40,7 +40,7 @@ Run every command from the clone's root folder.
 
 ### 0. Read and tell
 
-Tell your user, in a few lines, what switchbus is (README.md, first screen) and what setup can touch (the table above).
+Tell your user, in a few lines, what switchbus is (the README's first screen) and what setup can touch (the table above).
 
 ### 1. Look at the machine (changes nothing)
 
@@ -107,7 +107,7 @@ Show your user each block and its target file. Add only the ones they approve, f
 python3 install.py harness --add claude,codex
 ```
 
-The installer backs up each file first and adds one block between `<!-- switchbus: start -->` and `<!-- switchbus: end -->`. Offer a smaller first step if your user hesitates: they can paste the block from `harness-setup/` into one project's `AGENTS.md` and try it there before going machine-wide.
+The installer backs up each file first and adds one block between `<!-- switchbus: start -->` and `<!-- switchbus: end -->`. Offer a smaller first step if your user hesitates: they can paste the block from `agent-instructions/always-on/` into one project's `AGENTS.md` and try it there before going machine-wide.
 
 ### 7. Link the skills
 
@@ -116,7 +116,7 @@ python3 install.py skills --dry-run
 python3 install.py skills
 ```
 
-Links `skills/agent-bus` and `skills/compute-scheduler` into `~/.agents/skills/` (Codex, Gemini CLI) and `~/.claude/skills/` (Claude Code). Existing folders with those names are left alone.
+Links `agent-instructions/skills/agent-bus` and `agent-instructions/skills/compute-scheduler` into `~/.agents/skills/` (Codex, Gemini CLI) and `~/.claude/skills/` (Claude Code). Existing folders with those names are left alone.
 
 ### 8. Stop 4: background job (optional, default no)
 

@@ -1,8 +1,8 @@
-# compute: a memory-aware job scheduler for AI agents on one Mac
+# How `compute` works: taking turns on heavy jobs on one Mac
 
 `compute` decides which heavy job runs now and which waits, guards each job's memory, and stops a job that breaks what it declared. Every agent harness calls the same command, so a Claude Code session, a Codex session and a Gemini or Antigravity session queue for the same machine instead of each loading a model at once. One Python file, standard library only, macOS only. Rules in `~/.agents/compute/rules.toml`, state in `~/.agents/compute/state/` (or `COMPUTE_HOME`).
 
-Agents usually learn it from the `compute-scheduler` skill and the always-on line in `harness-setup/`. This page is the reference.
+Agents usually learn it from the `compute-scheduler` skill and the always-on line in [`agent-instructions/always-on/`](../agent-instructions/always-on/). This page is the reference.
 
 ## How it works
 
@@ -63,7 +63,7 @@ Example:
 
 Every harness runs shell commands, so all of them call the same absolute path; there is no MCP server or adapter.
 
-- **Codex:** in a sandboxed command, `compute` cannot write its state folder, and the sandbox also blocks the `kern.memorystatus_level` reading every grant depends on. Run every `compute` command with escalated permissions (the Codex block in `harness-setup/` says so).
+- **Codex:** in a sandboxed command, `compute` cannot write its state folder, and the sandbox also blocks the `kern.memorystatus_level` reading every grant depends on. Run every `compute` command with escalated permissions (the Codex block in `agent-instructions/always-on/codex.md` says so).
 - **Antigravity, Gemini CLI, Claude Code:** whether their sandboxes block either is checked per machine by `install.py detect`.
 
 ## Tests

@@ -14,7 +14,7 @@ Every change goes through this script so that it is the same in every agent harn
     python3 install.py uninstall [--dry-run]
 
 Exit codes: 0 done (or nothing to do), 1 stopped and needs the person, 2 not supported here.
-INSTALL.md is the runbook an agent follows; it says where to stop and ask.
+docs/install.md is the runbook an agent follows; it says where to stop and ask.
 """
 from __future__ import annotations
 
@@ -44,9 +44,9 @@ SYSCTL = "/usr/sbin/sysctl"  # absolute: agent shells often have a short PATH wi
 
 # Harness name: (folder that shows it is installed, command name, instruction file, block source)
 HARNESSES = {
-    "claude": (".claude", "claude", ".claude/CLAUDE.md", "harness-setup/claude.md"),
-    "codex": (".codex", "codex", ".codex/AGENTS.md", "harness-setup/codex.md"),
-    "gemini": (".gemini", "gemini", ".gemini/GEMINI.md", "harness-setup/gemini.md"),
+    "claude": (".claude", "claude", ".claude/CLAUDE.md", "agent-instructions/always-on/claude.md"),
+    "codex": (".codex", "codex", ".codex/AGENTS.md", "agent-instructions/always-on/codex.md"),
+    "gemini": (".gemini", "gemini", ".gemini/GEMINI.md", "agent-instructions/always-on/gemini.md"),
 }
 ANTIGRAVITY_RULES_DIR = ".gemini/config/rules"
 ANTIGRAVITY_FILES = ("switchbus-bus.md", "switchbus-compute.md")
@@ -406,7 +406,7 @@ def cmd_harness(args: argparse.Namespace) -> int:
                     continue
                 if not args.dry_run:
                     make_dirs(rules_dir, 0o755, False)
-                write_new_file(target, (REPO / "harness-setup" / "antigravity" / filename).read_text(), args.dry_run)
+                write_new_file(target, (REPO / "agent-instructions" / "always-on" / "antigravity" / filename).read_text(), args.dry_run)
             continue
         _, _, target, source = HARNESSES[name]
         add_block(home() / target, block_for(source), args.dry_run)
@@ -420,7 +420,7 @@ def cmd_skills(args: argparse.Namespace) -> int:
     tools = chosen_tools(args)
     for folder in (home() / ".agents" / "skills", home() / ".claude" / "skills"):
         for tool in tools:
-            link, target = folder / SKILLS[tool], REPO / "skills" / SKILLS[tool]
+            link, target = folder / SKILLS[tool], REPO / "agent-instructions" / "skills" / SKILLS[tool]
             if link.exists() or link.is_symlink():
                 same = link.is_symlink() and Path(os.readlink(link)) == target
                 print(f"  {link} {'already linked' if same else 'already exists; left alone'}")
