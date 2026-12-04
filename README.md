@@ -1,10 +1,6 @@
-<p align="center">
-  <img src="assets/icon.svg" alt="" width="88">
-</p>
+# <img src="assets/icon.svg" alt="" width="40" align="absmiddle"> switchbus
 
-<h1 align="center">switchbus</h1>
-
-<p align="center"><strong>Lets the AI coding assistants on your Mac see what each other are doing, message each other, and take turns on heavy work so the Mac doesn't freeze.</strong></p>
+**Lets the AI coding assistants on your Mac see what each other are doing, message each other, and take turns on heavy work so the Mac doesn't freeze.**
 
 Works with Claude Code (Terminal or desktop app), Codex, Gemini CLI and Antigravity. You set it up once; after that the assistants use it on their own. It runs entirely on your Mac, with no server and no account.
 
