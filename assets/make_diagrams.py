@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Generate two looping, animated SVG diagrams of how switchbus works. Standard library only.
+"""Generate the looping, animated bus diagram, and the Scene machinery the other generators use.
 
 Run: python3 assets/make_diagrams.py
-Writes how-the-bus-works.svg and how-the-scheduler-works.svg beside this file.
+Writes how-the-bus-works.svg beside this file. make_kanban.py draws the scheduler;
+make_walkthrough.py draws the two-assistants animation.
 The animation is SMIL inside the SVG (no script), so it plays when the file is
 shown as an image, including in a GitHub README.
 
@@ -135,56 +136,12 @@ def bus_scene():
     return s, (0.5, 2.2, 4.0, 7.6, 10.0)
 
 
-def scheduler_scene():
-    s = Scene(14.0, "Heavy jobs take turns in memory; a job that grows past its memory limit is stopped")
-    x0, y0, full, h = 120, 230, 720, 70
-    s.add("text", dict(x=40, y=40, font_family=SANS, font_size=20, fill=DIM), text="The compute scheduler")
-    s.add("text", dict(x=x0, y=y0 - 14, font_family=SANS, font_size=16, fill=DIM), text="machine memory")
-    s.add("rect", dict(x=x0, y=y0, width=full, height=h, rx=10, fill=PANEL, stroke=DIM, stroke_width=1.5))
-    s.add("rect", dict(x=x0 + full - 170, y=y0, width=170, height=h, rx=10, fill="#2A3550"))
-    s.add("text", dict(x=x0 + full - 85, y=y0 + 42, text_anchor="middle", font_family=SANS, font_size=15,
-                       fill=LINE), text="kept free for you")
-    cards = [(120, "model job A", TEAL), (400, "model job B", VIOLET), (620, "job C · small cap", CORAL)]
-    for x, name, colour in cards:
-        s.add("rect", dict(x=x, y=76, width=220, height=58, rx=10, fill=PANEL,
-                           stroke=colour, stroke_width=3))
-        s.add("text", dict(x=x + 14, y=101, font_family=MONO, font_size=17, fill=LINE), text=name)
-
-    def status(x, text, on, off, colour=DIM):
-        s.add("text", dict(x=x + 14, y=123, font_family=SANS, font_size=15, fill=colour),
-              {"opacity": shown(on, off)}, text)
-
-    status(120, "running", 1.0, 6.0, TEAL)
-    status(120, "finished", 6.3, 13.3)
-    status(400, "waiting its turn", 2.5, 6.4, ACCENT)
-    status(400, "running", 6.7, 13.3, VIOLET)
-    status(620, "running", 8.5, 10.0, CORAL)
-    status(620, "over its limit", 10.1, 10.8, RED)
-    status(620, "stopped", 11.0, 13.3, RED)
-    # Memory blocks.
-    s.add("rect", dict(x=x0, y=y0, height=h, rx=10, fill=TEAL),
-          {"width": [(1.0, 0.0), (1.6, 290.0), (6.0, 290.0), (6.4, 0.0)]})
-    s.add("rect", dict(x=x0, y=y0, height=h, rx=10, fill=VIOLET),
-          {"width": [(6.5, 0.0), (7.1, 290.0), (13.3, 290.0), (13.6, 0.0)]})
-    s.add("rect", dict(x=x0 + 300, y=y0, height=h, rx=10),
-          {"width": [(8.5, 0.0), (9.0, 70.0), (10.0, 70.0), (10.6, 150.0), (10.9, 150.0), (11.0, 0.0)],
-           "fill": [(0, CORAL), (10.0, CORAL), (10.1, RED)]})
-    s.add("line", dict(x1=x0 + 370, y1=y0 - 6, x2=x0 + 370, y2=y0 + h + 6, stroke=LINE, stroke_width=2,
-                       stroke_dasharray="5 4"), {"opacity": shown(8.5, 11.2)})
-    s.add("text", dict(x=x0 + 374, y=y0 + h + 24, font_family=SANS, font_size=14, fill=LINE),
-          {"opacity": shown(8.5, 11.2)}, "C's limit")
-    caption(s, "Two heavy jobs never run together. B waits its turn.", 0.4, 7.8, 384)
-    caption(s, "A job that grows past its memory limit is stopped within a second.", 8.3, 13.3, 384)
-    return s, (0.5, 4.0, 7.5, 9.5, 10.7, 12.0)
-
-
 if __name__ == "__main__":
     frames = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[1] == "--frames" else None
-    for name, (scene, moments) in (("how-the-bus-works", bus_scene()),
-                                   ("how-the-scheduler-works", scheduler_scene())):
+    for name, (scene, moments) in (("how-the-bus-works", bus_scene()),):
         (HERE / f"{name}.svg").write_text(scene.render())
         if frames:
             frames.mkdir(parents=True, exist_ok=True)
             for t in moments:
                 (frames / f"{name}-{t:04.1f}.svg").write_text(scene.render(frame=t))
-    print("wrote how-the-bus-works.svg and how-the-scheduler-works.svg")
+    print("wrote how-the-bus-works.svg")

@@ -27,7 +27,7 @@ If you run more than one AI assistant at a time:
 
 **`compute` makes heavy jobs take turns.** Before loading an AI model or running a large build, an assistant asks for a turn and says how much memory the job needs. One model job runs at a time, and a job that grows past its stated memory is stopped before the Mac runs out.
 
-<img src="assets/how-the-scheduler-works.svg" alt="Two model jobs take turns; a job that grows past its limit is stopped" width="100%">
+<img src="assets/how-the-scheduler-works.svg" alt="A board with Waiting, Running, Done and Stopped columns: one AI-model job runs while a test run goes beside it, the next model job waits its turn and then runs, and it is stopped when it grows past its memory limit" width="100%">
 
 You need `compute` only if your assistants run AI models on the Mac itself (transcribing audio or tagging photos locally, for example) or run large builds. Otherwise install `bus` alone.
 
