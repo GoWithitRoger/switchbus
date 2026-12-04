@@ -4,6 +4,23 @@
 
 Agents usually learn it from the `compute-scheduler` skill and the always-on line in [`agent-instructions/always-on/`](../agent-instructions/always-on/). This page is the reference.
 
+## What it looks like
+
+`compute status` with one model job running and a second waiting its turn. Captured from the real tool with two stand-in jobs that only wait, so memory in use shows 0.0.
+
+```text
+Compute on this machine    Fri 04 Dec 10:31    memory free 49% (about 11.8 of 24 GB); 18 GB can be claimed
+
+RUNNING
+  model family-photos  tag 3,000 photos with a local vision model  cap 6 GB  now 0.0 GB (peak 0.0)  [c-dec78d]
+        claude/photo-tagger; started 10:31, expects 40 m, checkpoints every 10 m
+  cpu   (free)
+
+WAITING
+  1. model homework-helper  transcribe 12 lecture recordings  cap 4 GB  expects 20 m  waiting 8 s  [c-c3064d]
+       codex/transcripts; starts when: the running model job (family-photos: tag 3,000 photos with a local vision model) ends, expected 11:11
+```
+
 ## How it works
 
 - **Claim.** Every heavy job runs under a claim recording agent, project, purpose, kind, memory cap, expected duration and how often it can yield. All flags are required; there are no defaults.
