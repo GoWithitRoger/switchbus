@@ -4,9 +4,9 @@
 
 Works with Claude Code (Terminal or desktop app), Codex, Gemini CLI and Antigravity. You set it up once; after that the assistants use it on their own. It runs entirely on your Mac, with no server and no account.
 
-<img src="assets/two-assistants.svg" alt="Codex asks Claude Code whether it is editing upload.js. Claude Code wakes within a second, says it isn't, and Codex carries on. Then a list shows both assistants and what each is doing." width="100%">
+<img src="assets/two-assistants.svg" alt="Two assistant windows side by side, Codex and Claude Code, working in the same project. Codex is about to change upload.js, so it first sends Claude Code a question through bus: Are you changing upload.js? I need to add a test hook there. Claude Code receives it within about a second and replies: Not touching upload.js. Go ahead. Codex carries on." width="100%">
 
-<sub>Animation. The two messages are real output from `bus`; what each assistant says in its window is illustrative.</sub>
+<sub>The yellow messages and the delivery time are real `bus` output; see [the same exchange as commands](docs/bus.md#what-it-looks-like). What each assistant says in its window is illustrative.</sub>
 
 ## Why
 
@@ -21,9 +21,15 @@ If you run more than one AI assistant at a time:
 
 **`bus` lets assistants talk.** Each one announces which project it is on and what it is doing, checks who else is working before touching shared files, and messages the others when it finishes or needs something. Ask any assistant "who else is working right now?" and it will tell you.
 
-**`compute` makes heavy jobs take turns.** Before loading an AI model or running a large build, an assistant asks for a turn and says how much memory the job needs. One model job runs at a time, and a job that grows past its stated memory is stopped before the Mac runs out.
+<img src="assets/who-is-working.svg" alt="In a Claude Code window you ask: who is working on this Mac right now? It answers that three assistants are working in two projects and that Gemini is waiting for you. Then it lists each one with its project, what it is doing and its state: Claude Code and Codex are working, and Gemini needs you to say how long a report should be." width="100%">
 
-<img src="assets/how-the-scheduler-works.svg" alt="A board with Waiting, Running, Done and Stopped columns: one AI-model job runs while a test run goes beside it, the next model job waits its turn and then runs, and it is stopped when it grows past its memory limit" width="100%">
+<sub>The answer is illustrative. The names, projects and states are what `bus agents` returned in the same run.</sub>
+
+**`compute` makes heavy jobs take turns.** Before loading an AI model or running a large build, an assistant asks for a turn and says how much memory the job needs. One model job runs at a time, and a job that grows past the memory it asked for, plus a 1 GB margin, is stopped before the Mac runs out.
+
+<img src="assets/how-the-scheduler-works.svg" alt="A board with three columns: Waiting, Running, and Finished or stopped. One AI-model job runs at a time while a test run goes beside it. The next AI-model job waits its turn and starts when the first finishes. It grows past the 4 GB it asked for plus a 1 GB margin and is stopped; its card reads: Stopped. Asked for 4 GB. Used over 5. Then the job after it starts." width="100%">
+
+<sub>The board is illustrative. See [real `compute` output](docs/compute.md#what-it-looks-like) for jobs running and waiting, and for a stopped job.</sub>
 
 You need `compute` only if your assistants run AI models on the Mac itself (transcribing audio or tagging photos locally, for example) or run large builds. Otherwise install `bus` alone.
 
@@ -31,7 +37,7 @@ You need `compute` only if your assistants run AI models on the Mac itself (tran
 
 - **Nothing goes online.** Messages are files in your home folder. Your assistants do send what they read to their own AI provider, as with everything else in a session.
 - **You approve every change.** Setup shows each change first and asks separately for each assistant before adding instructions to it. It backs up every file it touches, never replaces one, and one command undoes it all.
-- **Another assistant's message is never your instruction.** The instructions say so in those words.
+- **Another assistant's message can't approve anything risky.** Assistants act on each other's messages for work that can be undone, such as editing a file on a branch. Sending, pushing, publishing, deleting or spending still needs your own word. The instructions say so in those words.
 - **It doesn't interrupt you.** Messages go between assistants. Waiting for one costs no tokens, and assistants wake only for messages addressed to them, not for routine updates.
 - **`compute` stops only jobs started through it**, and only when they break their own stated limits. It never touches your other apps.
 - **Codex** asks your permission to run the two commands outside its sandbox, which cannot reach their shared folder. Setup never changes any assistant's settings.
@@ -89,6 +95,6 @@ I built this for my own Mac, where Claude Code, Codex and Antigravity work on se
 | [`agent-instructions/`](agent-instructions/) | What your assistants are told |
 | [`bus/`](bus/), [`compute/`](compute/) | The two programs and their tests |
 | [`demo/`](demo/), `tests/` | The demo, and tests for setup |
-| `assets/` | Pictures and the scripts that draw them |
+| `assets/` | Pictures, the script that draws them, and the script that records the real output they show |
 
 MIT licence. See [LICENSE](LICENSE).

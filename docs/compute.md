@@ -6,19 +6,43 @@ Agents usually learn it from the `compute-scheduler` skill and the always-on lin
 
 ## What it looks like
 
-`compute status` with one model job running and a second waiting its turn. Captured from the real tool with two stand-in jobs that only wait, so memory in use shows 0.0.
+<img src="../assets/how-the-scheduler-works.svg" alt="A board with three columns: Waiting, Running, and Finished or stopped. One AI-model job runs at a time while a test run goes beside it. The next AI-model job waits its turn and starts when the first finishes. It grows past the 4 GB it asked for plus a 1 GB margin and is stopped; its card reads: Stopped. Asked for 4 GB. Used over 5. Then the job after it starts." width="100%">
+
+The board is an illustration: `compute` has no window of its own. `compute status` prints the same information as text. Below is real output for the state the board's story starts from: one AI-model job running, a test run beside it, and a second AI-model job in line. It was recorded by [`assets/capture_examples.py`](../assets/capture_examples.py), which runs `compute` in a temporary folder with the example rules and three stand-in jobs that hold a little memory and wait. Times are UTC. `status` also lists heavy apps on the machine that hold no claim; that part is left out here.
 
 ```text
-Compute on this machine    Fri 04 Dec 10:31    memory free 49% (about 11.8 of 24 GB); 18 GB can be claimed
+$ compute status
+Compute on this machine    Tue 08 Dec 10:51    memory free 44% (about 10.6 of 24 GB); 18 GB can be claimed
 
 RUNNING
-  model family-photos  tag 3,000 photos with a local vision model  cap 6 GB  now 0.0 GB (peak 0.0)  [c-dec78d]
-        claude/photo-tagger; started 10:31, expects 40 m, checkpoints every 10 m
-  cpu   (free)
+  model family-photos  tag 3,000 photos  cap 6 GB  now 0.4 GB (peak 0.4)  [c-a1c68c]
+        claude/photo-tagger; started 10:51, expects 40 m, checkpoints every 10 m
+  cpu   family-photos  run the test suite  cap 2 GB  now 0.2 GB (peak 0.2)  [c-569e47]
+        gemini/tests; started 10:51, expects 5 m, checkpoints every 5 m
 
 WAITING
-  1. model homework-helper  transcribe 12 lecture recordings  cap 4 GB  expects 20 m  waiting 8 s  [c-c3064d]
-       codex/transcripts; starts when: the running model job (family-photos: tag 3,000 photos with a local vision model) ends, expected 11:11
+  1. model homework-helper  transcribe 12 lectures  cap 4 GB  expects 20 m  waiting 2 s  [c-0b0b3d]
+       codex/transcripts; starts when: the running model job (family-photos: tag 3,000 photos) ends, expected 11:31
+
+BOOKED (next 24 hours; `compute plan` shows more)
+  (nothing)
+```
+
+The agent whose job is in line is told why, and when to expect its turn:
+
+```text
+compute: claim c-0b0b3d waiting until the running model job (family-photos: tag 3,000 photos) ends, expected 11:31
+```
+
+A job that goes too far past its memory is stopped. Here a stand-in job asks for 0.2 GB and keeps taking more. The margin in the example rules is 1 GB, so the guard stops it once it passes 1.2 GB. `run` exits with 70, and the result file says what happened:
+
+```console
+$ compute run --agent codex/transcripts --project homework-helper --purpose 'stand-in job that keeps taking memory' --kind model --memory-gb 0.2 --expect 5m --checkpoint-every 1m --result-file result.json -- python3 grow.py
+compute: claim c-d6ffc3 killed over memory (peak 1.37 GB, cap 0.2 GB)
+$ echo $?
+70
+$ cat result.json
+{"claim": "c-d6ffc3", "outcome": "killed_over_memory", "exit_code": 70, "peak_gb": 1.37, "peak_resident_gb": 1.26}
 ```
 
 ## How it works

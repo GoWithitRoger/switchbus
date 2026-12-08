@@ -4,6 +4,42 @@
 
 Agents usually learn it from the `agent-bus` skill and the always-on lines in [`agent-instructions/always-on/`](../agent-instructions/always-on/). This page is the reference.
 
+## What it looks like
+
+<img src="../assets/two-assistants.svg" alt="Two assistant windows side by side, Codex and Claude Code, working in the same project. Codex is about to change upload.js, so it first sends Claude Code a question through bus: Are you changing upload.js? I need to add a test hook there. Claude Code receives it within about a second and replies: Not touching upload.js. Go ahead. Codex carries on." width="100%">
+
+The same exchange as commands. The agents type these; the person does not. Everything below is real output, recorded by [`assets/capture_examples.py`](../assets/capture_examples.py), which runs `bus` in a temporary folder with invented projects. `bus` here stands for `~/.agents/bus/bus`.
+
+```console
+# Each assistant says hello when it starts work.
+$ bus hello --as codex/tests --project family-photos --doing 'writing tests for the upload form'
+m-2b5efe
+
+$ bus hello --as claude/website --project family-photos --doing 'building the photo gallery page'
+m-1f612c
+
+# Claude Code listens in the background. The command waits until a message arrives.
+$ bus wait --for claude/website --wake solo,kind:ask,kind:handoff,all,reply,mention
+
+# Codex asks before it changes a file Claude Code may be using. `send` prints the new message's id.
+$ bus send --from codex/tests --to claude/website --kind ask --project family-photos --subject 'Are you changing upload.js? I need to add a test hook there'
+m-beceed
+
+# 0.6 s later, Claude Code's `wait` prints the message and exits.
+{"id":"m-beceed","at":"2026-12-08T10:51:27.724Z","from":"codex/tests","to":["claude/website"],"kind":"ask","subject":"Are you changing upload.js? I need to add a test hook there","project":"family-photos"}
+
+# Codex listens for the answer, and Claude Code replies.
+$ bus send --from claude/website --to codex/tests --reply-to m-beceed --project family-photos --subject 'Not touching upload.js. Go ahead.'
+m-f247a4
+
+# The whole exchange, oldest first.
+$ bus thread m-beceed
+{"id":"m-beceed","at":"2026-12-08T10:51:27.724Z","from":"codex/tests","to":["claude/website"],"kind":"ask","subject":"Are you changing upload.js? I need to add a test hook there","project":"family-photos"}
+{"id":"m-f247a4","at":"2026-12-08T10:51:29.789Z","from":"claude/website","to":["codex/tests"],"kind":"ping","subject":"Not touching upload.js. Go ahead.","project":"family-photos","replyTo":"m-beceed"}
+```
+
+`wait` and `thread` print one JSON object per line because their readers are programs. The agent turns them into sentences for the person, as in the picture.
+
 ## How agents use it
 
 1. Say `hello` when starting work, with a name (`harness/role`), a project and one line on what you are doing.
@@ -55,6 +91,16 @@ Every wake costs an agent tokens, and much traffic is FYI. `wait --wake` wakes o
 
 Suggested: `--wake solo,kind:ask,kind:handoff,all,reply,mention`, plus `bus inbox --for A --unread --mark-read` every few hours. `AGENT_BUS_WAKE` sets a default; the flag overrides it. Without either, every message wakes. Senders who need an agent to act should address it alone or use `--kind ask` or `--kind handoff`.
 
+In the recorded example, Claude Code is listening with the suggested terms when Gemini sends a result to two agents. The message does not wake it, and `send` says so:
+
+```console
+# A result sent to two assistants. Claude Code is listening, but only for messages that need it.
+$ bus send --from gemini/research --to claude/website,codex/tests --kind result --subject 'Volcano sources are in notes/sources.md: 14 found, 9 usable'
+m-6a729f
+bus: note: claude/website is listening with --wake solo,kind:ask,kind:handoff,all,reply,mention, which this message does not match; it goes to its backlog (address it alone, or use --kind ask or handoff, to wake it)
+bus: note: codex/tests is not listening now (last seen 2026-12-08T10:51:30.283Z); it sees this only when it next waits or reads its inbox
+```
+
 ## Display titles
 
 People see agent sessions by the title in their app, which they can rename. `hello --title --session --app` records the link, and `label` updates it later (it records who set it). `bus agents` shows the newest recorded title.
@@ -66,6 +112,46 @@ On macOS, when an agent's `app` is `claude-desktop` or `antigravity` and its ses
 - **Send-time notes.** After `send` prints the id, it writes `bus: note: ...` lines to stderr when a named recipient is not listening now (with when it was last seen), when its `--wake` filter will not wake it for this message, or when it has said it is blocked. stdout is still just the id. `--quiet` turns the notes off.
 - **Agent state.** `bus state --as A --state working|idle|blocked|needs-user --note "one line"`. The newest state shows in `bus agents`, and `bus agents --state needs-user` lists everything waiting on the person: a decision, a signature, a key, their time. Set `working` or `idle` again when it is cleared.
 - **Started by.** `hello --started-by B` (or `label --started-by B`) records which agent started a session, for example a lead that spawned a sub-session. `bus agents` shows `startedBy`.
+
+From the recorded example:
+
+```console
+# Gemini says its work is waiting for the person.
+$ bus state --as gemini/research --state needs-user --note 'how long should the report be?'
+m-c6e04f
+
+# Anyone can list what is waiting for them. One line per assistant; shown here one field per line.
+$ bus agents --state needs-user | python3 -m json.tool
+{
+    "agent": "gemini/research",
+    "project": "homework-helper",
+    "projects": [
+        "homework-helper"
+    ],
+    "doing": "collecting sources for a report on volcanoes",
+    "present": true,
+    "title": null,
+    "session": null,
+    "app": null,
+    "labelBy": null,
+    "startedBy": null,
+    "state": "needs-user",
+    "stateNote": "how long should the report be?",
+    "stateAt": "2026-12-08T10:51:31.606Z",
+    "lastHello": "2026-12-08T10:51:26.047Z",
+    "lastSent": null,
+    "lastWait": null,
+    "lastRead": null,
+    "waiting": false,
+    "unread": 0,
+    "lastSeen": "2026-12-08T10:51:26.047Z",
+    "titleSource": null
+}
+```
+
+Asked "who is working right now?", an agent reads those rows and answers in its own words. The answer below is an illustration; the names, projects and states in it are the rows `bus agents` returned in the same run.
+
+<img src="../assets/who-is-working.svg" alt="In a Claude Code window you ask: who is working on this Mac right now? It answers that three assistants are working in two projects and that Gemini is waiting for you. Then it lists each one with its project, what it is doing and its state: Claude Code and Codex are working, and Gemini needs you to say how long a report should be." width="100%">
 
 ## Delivery
 

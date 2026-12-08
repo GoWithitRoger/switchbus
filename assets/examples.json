@@ -1,0 +1,124 @@
+{
+ "captured": "2026-12-08",
+ "how": "python3 assets/capture_examples.py (real bus and compute, temporary folders, stand-in jobs)",
+ "bus": {
+  "exchange_session": "# Each assistant says hello when it starts work.\n$ bus hello --as codex/tests --project family-photos --doing 'writing tests for the upload form'\nm-2b5efe\n\n$ bus hello --as claude/website --project family-photos --doing 'building the photo gallery page'\nm-1f612c\n\n# Claude Code listens in the background. The command waits until a message arrives.\n$ bus wait --for claude/website --wake solo,kind:ask,kind:handoff,all,reply,mention\n\n# Codex asks before it changes a file Claude Code may be using. `send` prints the new message's id.\n$ bus send --from codex/tests --to claude/website --kind ask --project family-photos --subject 'Are you changing upload.js? I need to add a test hook there'\nm-beceed\n\n# 0.6 s later, Claude Code's `wait` prints the message and exits.\n{\"id\":\"m-beceed\",\"at\":\"2026-12-08T10:51:27.724Z\",\"from\":\"codex/tests\",\"to\":[\"claude/website\"],\"kind\":\"ask\",\"subject\":\"Are you changing upload.js? I need to add a test hook there\",\"project\":\"family-photos\"}\n\n# Codex listens for the answer, and Claude Code replies.\n$ bus send --from claude/website --to codex/tests --reply-to m-beceed --project family-photos --subject 'Not touching upload.js. Go ahead.'\nm-f247a4\n\n# The whole exchange, oldest first.\n$ bus thread m-beceed\n{\"id\":\"m-beceed\",\"at\":\"2026-12-08T10:51:27.724Z\",\"from\":\"codex/tests\",\"to\":[\"claude/website\"],\"kind\":\"ask\",\"subject\":\"Are you changing upload.js? I need to add a test hook there\",\"project\":\"family-photos\"}\n{\"id\":\"m-f247a4\",\"at\":\"2026-12-08T10:51:29.789Z\",\"from\":\"claude/website\",\"to\":[\"codex/tests\"],\"kind\":\"ping\",\"subject\":\"Not touching upload.js. Go ahead.\",\"project\":\"family-photos\",\"replyTo\":\"m-beceed\"}",
+  "needs_user_session": "# Gemini says its work is waiting for the person.\n$ bus state --as gemini/research --state needs-user --note 'how long should the report be?'\nm-c6e04f\n\n# Anyone can list what is waiting for them. One line per assistant; shown here one field per line.\n$ bus agents --state needs-user | python3 -m json.tool\n{\n    \"agent\": \"gemini/research\",\n    \"project\": \"homework-helper\",\n    \"projects\": [\n        \"homework-helper\"\n    ],\n    \"doing\": \"collecting sources for a report on volcanoes\",\n    \"present\": true,\n    \"title\": null,\n    \"session\": null,\n    \"app\": null,\n    \"labelBy\": null,\n    \"startedBy\": null,\n    \"state\": \"needs-user\",\n    \"stateNote\": \"how long should the report be?\",\n    \"stateAt\": \"2026-12-08T10:51:31.606Z\",\n    \"lastHello\": \"2026-12-08T10:51:26.047Z\",\n    \"lastSent\": null,\n    \"lastWait\": null,\n    \"lastRead\": null,\n    \"waiting\": false,\n    \"unread\": 0,\n    \"lastSeen\": \"2026-12-08T10:51:26.047Z\",\n    \"titleSource\": null\n}",
+  "backlog_session": "# A result sent to two assistants. Claude Code is listening, but only for messages that need it.\n$ bus send --from gemini/research --to claude/website,codex/tests --kind result --subject 'Volcano sources are in notes/sources.md: 14 found, 9 usable'\nm-6a729f\nbus: note: claude/website is listening with --wake solo,kind:ask,kind:handoff,all,reply,mention, which this message does not match; it goes to its backlog (address it alone, or use --kind ask or handoff, to wake it)\nbus: note: codex/tests is not listening now (last seen 2026-12-08T10:51:30.283Z); it sees this only when it next waits or reads its inbox",
+  "ask": {
+   "id": "m-beceed",
+   "at": "2026-12-08T10:51:27.724Z",
+   "from": "codex/tests",
+   "to": [
+    "claude/website"
+   ],
+   "kind": "ask",
+   "subject": "Are you changing upload.js? I need to add a test hook there",
+   "project": "family-photos"
+  },
+  "ask_delivered_after_s": 0.6,
+  "reply": {
+   "id": "m-f247a4",
+   "at": "2026-12-08T10:51:29.789Z",
+   "from": "claude/website",
+   "to": [
+    "codex/tests"
+   ],
+   "kind": "ping",
+   "subject": "Not touching upload.js. Go ahead.",
+   "project": "family-photos",
+   "replyTo": "m-beceed"
+  },
+  "agents": [
+   {
+    "agent": "claude/website",
+    "project": "family-photos",
+    "projects": [
+     "family-photos"
+    ],
+    "doing": "building the photo gallery page",
+    "present": true,
+    "title": null,
+    "session": null,
+    "app": null,
+    "labelBy": null,
+    "startedBy": null,
+    "state": "working",
+    "stateNote": null,
+    "stateAt": "2026-12-08T10:51:26.153Z",
+    "lastHello": "2026-12-08T10:51:25.996Z",
+    "lastSent": "2026-12-08T10:51:29.789Z",
+    "lastWait": "2026-12-08T10:51:30.392Z",
+    "lastRead": "2026-12-08T10:51:28.215Z",
+    "waiting": true,
+    "unread": 0,
+    "lastSeen": "2026-12-08T10:51:30.392Z",
+    "titleSource": null
+   },
+   {
+    "agent": "codex/tests",
+    "project": "family-photos",
+    "projects": [
+     "family-photos"
+    ],
+    "doing": "writing tests for the upload form",
+    "present": true,
+    "title": null,
+    "session": null,
+    "app": null,
+    "labelBy": null,
+    "startedBy": null,
+    "state": "working",
+    "stateNote": null,
+    "stateAt": "2026-12-08T10:51:26.100Z",
+    "lastHello": "2026-12-08T10:51:25.946Z",
+    "lastSent": "2026-12-08T10:51:27.724Z",
+    "lastWait": "2026-12-08T10:51:28.275Z",
+    "lastRead": "2026-12-08T10:51:30.283Z",
+    "waiting": false,
+    "unread": 0,
+    "lastSeen": "2026-12-08T10:51:30.283Z",
+    "titleSource": null
+   },
+   {
+    "agent": "gemini/research",
+    "project": "homework-helper",
+    "projects": [
+     "homework-helper"
+    ],
+    "doing": "collecting sources for a report on volcanoes",
+    "present": true,
+    "title": null,
+    "session": null,
+    "app": null,
+    "labelBy": null,
+    "startedBy": null,
+    "state": "needs-user",
+    "stateNote": "how long should the report be?",
+    "stateAt": "2026-12-08T10:51:31.606Z",
+    "lastHello": "2026-12-08T10:51:26.047Z",
+    "lastSent": null,
+    "lastWait": null,
+    "lastRead": null,
+    "waiting": false,
+    "unread": 0,
+    "lastSeen": "2026-12-08T10:51:26.047Z",
+    "titleSource": null
+   }
+  ]
+ },
+ "compute": {
+  "status_session": "$ compute status\nCompute on this machine    Tue 08 Dec 10:51    memory free 44% (about 10.6 of 24 GB); 18 GB can be claimed\n\nRUNNING\n  model family-photos  tag 3,000 photos  cap 6 GB  now 0.4 GB (peak 0.4)  [c-a1c68c]\n        claude/photo-tagger; started 10:51, expects 40 m, checkpoints every 10 m\n  cpu   family-photos  run the test suite  cap 2 GB  now 0.2 GB (peak 0.2)  [c-569e47]\n        gemini/tests; started 10:51, expects 5 m, checkpoints every 5 m\n\nWAITING\n  1. model homework-helper  transcribe 12 lectures  cap 4 GB  expects 20 m  waiting 2 s  [c-0b0b3d]\n       codex/transcripts; starts when: the running model job (family-photos: tag 3,000 photos) ends, expected 11:31\n\nBOOKED (next 24 hours; `compute plan` shows more)\n  (nothing)",
+  "waiting_notice": "compute: claim c-0b0b3d waiting until the running model job (family-photos: tag 3,000 photos) ends, expected 11:31",
+  "stopped_session": "$ compute run --agent codex/transcripts --project homework-helper --purpose 'stand-in job that keeps taking memory' --kind model --memory-gb 0.2 --expect 5m --checkpoint-every 1m --result-file result.json -- python3 grow.py\ncompute: claim c-d6ffc3 killed over memory (peak 1.37 GB, cap 0.2 GB)\n$ echo $?\n70\n$ cat result.json\n{\"claim\": \"c-d6ffc3\", \"outcome\": \"killed_over_memory\", \"exit_code\": 70, \"peak_gb\": 1.37, \"peak_resident_gb\": 1.26}",
+  "stopped": {
+   "asked_gb": 0.2,
+   "margin_gb": 1,
+   "claim": "c-d6ffc3",
+   "outcome": "killed_over_memory",
+   "exit_code": 70,
+   "peak_gb": 1.37,
+   "peak_resident_gb": 1.26
+  }
+ }
+}
