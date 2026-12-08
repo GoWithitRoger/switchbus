@@ -12,17 +12,17 @@ The board is an illustration: `compute` has no window of its own. `compute statu
 
 ```text
 $ compute status
-Compute on this machine    Tue 08 Dec 10:51    memory free 44% (about 10.6 of 24 GB); 18 GB can be claimed
+Compute on this machine    Tue 08 Dec 11:03    memory free 54% (about 13.0 of 24 GB); 18 GB can be claimed
 
 RUNNING
-  model family-photos  tag 3,000 photos  cap 6 GB  now 0.4 GB (peak 0.4)  [c-a1c68c]
-        claude/photo-tagger; started 10:51, expects 40 m, checkpoints every 10 m
-  cpu   family-photos  run the test suite  cap 2 GB  now 0.2 GB (peak 0.2)  [c-569e47]
-        gemini/tests; started 10:51, expects 5 m, checkpoints every 5 m
+  model recipe-site  tag 3,000 recipe photos  cap 6 GB  now 0.4 GB (peak 0.4)  [c-93f2b0]
+        claude/photo-tagger; started 11:02, expects 40 m, checkpoints every 10 m
+  cpu   recipe-site  run the test suite  cap 2 GB  now 0.2 GB (peak 0.2)  [c-aaa098]
+        gemini/tests; started 11:02, expects 5 m, checkpoints every 5 m
 
 WAITING
-  1. model homework-helper  transcribe 12 lectures  cap 4 GB  expects 20 m  waiting 2 s  [c-0b0b3d]
-       codex/transcripts; starts when: the running model job (family-photos: tag 3,000 photos) ends, expected 11:31
+  1. model podcast-notes  transcribe 12 episodes  cap 4 GB  expects 20 m  waiting 2 s  [c-eebdd7]
+       codex/transcripts; starts when: the running model job (recipe-site: tag 3,000 recipe photos) ends, expected 11:42
 
 BOOKED (next 24 hours; `compute plan` shows more)
   (nothing)
@@ -31,18 +31,18 @@ BOOKED (next 24 hours; `compute plan` shows more)
 The agent whose job is in line is told why, and when to expect its turn:
 
 ```text
-compute: claim c-0b0b3d waiting until the running model job (family-photos: tag 3,000 photos) ends, expected 11:31
+compute: claim c-eebdd7 waiting until the running model job (recipe-site: tag 3,000 recipe photos) ends, expected 11:42
 ```
 
 A job that goes too far past its memory is stopped. Here a stand-in job asks for 0.2 GB and keeps taking more. The margin in the example rules is 1 GB, so the guard stops it once it passes 1.2 GB. `run` exits with 70, and the result file says what happened:
 
 ```console
-$ compute run --agent codex/transcripts --project homework-helper --purpose 'stand-in job that keeps taking memory' --kind model --memory-gb 0.2 --expect 5m --checkpoint-every 1m --result-file result.json -- python3 grow.py
-compute: claim c-d6ffc3 killed over memory (peak 1.37 GB, cap 0.2 GB)
+$ compute run --agent codex/transcripts --project podcast-notes --purpose 'stand-in job that keeps taking memory' --kind model --memory-gb 0.2 --expect 5m --checkpoint-every 1m --result-file result.json -- python3 grow.py
+compute: claim c-053cc4 killed over memory (peak 1.23 GB, cap 0.2 GB)
 $ echo $?
 70
 $ cat result.json
-{"claim": "c-d6ffc3", "outcome": "killed_over_memory", "exit_code": 70, "peak_gb": 1.37, "peak_resident_gb": 1.26}
+{"claim": "c-053cc4", "outcome": "killed_over_memory", "exit_code": 70, "peak_gb": 1.23, "peak_resident_gb": 1.24}
 ```
 
 ## How it works

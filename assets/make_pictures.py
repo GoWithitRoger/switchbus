@@ -197,7 +197,7 @@ def two_assistants(examples: dict) -> None:
         said(left, top + 86, w, ["I need to add a test hook to upload.js.",
                                  f"{answerer_name} is in this project too, so I'll",
                                  "ask before I change that file."], loop, 0.4, 3.0),
-        meanwhile(right, top + 86, ["Building the gallery page.", "Listening for messages."]),
+        meanwhile(right, top + 86, ["Building the search page.", "Listening for messages."]),
         message(top + 150, f'ask · {ask["from"]} → {ask["to"][0]}', ask["subject"], True, loop, 3.2,
                 f'delivered in {bus["ask_delivered_after_s"]:.1f} s'),
         meanwhile(left, top + 232, ["Waiting for the answer."]),
@@ -205,7 +205,7 @@ def two_assistants(examples: dict) -> None:
                                    "I'm not. I'll tell it to go ahead."], loop, 4.6, 7.8),
         message(top + 268, f'reply · {reply["from"]} → {reply["to"][0]}', reply["subject"], False, loop, 8.0),
         said(left, top + 350, w, [f"{answerer_name} says go ahead.", "Adding the test hook now."], loop, 9.4, 12.6),
-        meanwhile(right, top + 350, ["Back to the gallery page."]),
+        meanwhile(right, top + 350, ["Back to the search page."]),
     ]
     picture("two-assistants.svg", top + h + 16, (
         f"Two assistant windows side by side. {asker_name} is about to change a file, sees that {answerer_name} is "
@@ -389,7 +389,7 @@ def scheduler() -> None:
                  running=[(back, 8.8)], memory=[(0, 3.4), (4.0, 3.4), (8.5, 4.6)],
                  finished=[(0, back), (9.0, total)]),
         # Codex's model job is next in line. It runs, grows past what it asked for plus the margin, and is stopped.
-        job_card(loop, "codex", "Transcribe lectures", "AI model", 4,
+        job_card(loop, "codex", "Transcribe episodes", "AI model", 4,
                  route((back, first), (9.5, first), (10.3, model), (14.6, model), (15.4, ended[1])), seen,
                  waiting=[(back, 9.8)], running=[(10.1, 14.8)],
                  memory=[(0, 0), (10.4, 0), (12.0, 3.5), (12.8, 4.0), (14.4, 5.0)],

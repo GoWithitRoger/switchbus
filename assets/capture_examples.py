@@ -92,12 +92,12 @@ def capture_bus(home: Path) -> dict:
 def bus_example(bus: Tool) -> dict:
 
     bus.note("Each assistant says hello when it starts work.")
-    bus.run("hello", "--as", "codex/tests", "--project", "family-photos",
+    bus.run("hello", "--as", "codex/tests", "--project", "recipe-site",
             "--doing", "writing tests for the upload form")
-    bus.run("hello", "--as", "claude/website", "--project", "family-photos",
-            "--doing", "building the photo gallery page")
-    bus.run("hello", "--as", "gemini/research", "--project", "homework-helper",
-            "--doing", "collecting sources for a report on volcanoes", record=False)
+    bus.run("hello", "--as", "claude/website", "--project", "recipe-site",
+            "--doing", "building the recipe search page")
+    bus.run("hello", "--as", "gemini/research", "--project", "trip-budget",
+            "--doing", "comparing hotel prices for the trip budget", record=False)
     bus.run("state", "--as", "codex/tests", "--state", "working", record=False)
     bus.run("state", "--as", "claude/website", "--state", "working", record=False)
 
@@ -110,7 +110,7 @@ def bus_example(bus: Tool) -> dict:
     bus.note("Codex asks before it changes a file Claude Code may be using. `send` prints the new message's id.")
     sent_at = time.monotonic()
     ask_id = bus.run("send", "--from", "codex/tests", "--to", "claude/website", "--kind", "ask",
-                     "--project", "family-photos",
+                     "--project", "recipe-site",
                      "--subject", "Are you changing upload.js? I need to add a test hook there").stdout.strip()
     delivered = listener.stdout.readline()
     seconds = round(time.monotonic() - sent_at, 1)
@@ -123,7 +123,7 @@ def bus_example(bus: Tool) -> dict:
     answer_wait = bus.start("wait", "--for", "codex/tests", "--wake", WAKE)
     time.sleep(1.5)
     bus.run("send", "--from", "claude/website", "--to", "codex/tests", "--reply-to", ask_id,
-            "--project", "family-photos", "--subject", "Not touching upload.js. Go ahead.")
+            "--project", "recipe-site", "--subject", "Not touching upload.js. Go ahead.")
     reply = json.loads(answer_wait.stdout.readline())
     answer_wait.wait(timeout=10)
 
@@ -137,7 +137,7 @@ def bus_example(bus: Tool) -> dict:
 
     bus.note("Gemini says its work is waiting for the person.")
     bus.run("state", "--as", "gemini/research", "--state", "needs-user",
-            "--note", "how long should the report be?")
+            "--note", "which dates should I price?")
     bus.note("Anyone can list what is waiting for them. One line per assistant; shown here one field per line.")
     needing = bus.run("agents", "--state", "needs-user", record=False).stdout
     pretty = subprocess.run([sys.executable, "-m", "json.tool"], input=needing, capture_output=True, text=True).stdout
@@ -147,7 +147,7 @@ def bus_example(bus: Tool) -> dict:
 
     bus.note("A result sent to two assistants. Claude Code is listening, but only for messages that need it.")
     bus.run("send", "--from", "gemini/research", "--to", "claude/website,codex/tests", "--kind", "result",
-            "--subject", "Volcano sources are in notes/sources.md: 14 found, 9 usable")
+            "--subject", "Hotel prices are in notes/hotels.md: 14 found, 9 within budget")
     backlog = bus.run("inbox", "--for", "claude/website", "--unread", record=False).stdout.splitlines()
     still_waiting = relisten.poll() is None
     relisten.terminate()
@@ -187,17 +187,17 @@ def compute_example(compute: Tool, home: Path) -> dict:
         return ["run", "--agent", agent, "--project", project, "--purpose", purpose, "--kind", kind,
                 "--memory-gb", memory, "--expect", expect, "--checkpoint-every", every]
 
-    photos = compute.start(*flags("claude/photo-tagger", "family-photos", "tag 3,000 photos",
+    photos = compute.start(*flags("claude/photo-tagger", "recipe-site", "tag 3,000 recipe photos",
                                   "model", "6", "40m", "10m"), "--", *stand_in(400))
     time.sleep(1.5)
-    tests = compute.start(*flags("gemini/tests", "family-photos", "run the test suite",
+    tests = compute.start(*flags("gemini/tests", "recipe-site", "run the test suite",
                                  "cpu", "2", "5m", "5m"), "--", *stand_in(200))
     time.sleep(1.0)
-    lectures = compute.start(*flags("codex/transcripts", "homework-helper", "transcribe 12 lectures",
+    episodes = compute.start(*flags("codex/transcripts", "podcast-notes", "transcribe 12 episodes",
                                     "model", "4", "20m", "10m"), "--", *stand_in(10))
     time.sleep(2.5)   # long enough for the guards to save a first memory reading
     status = compute.run("status", record=False).stdout
-    if "WAITING\n  1. model homework-helper" not in status or "cpu   family-photos" not in status:
+    if "WAITING\n  1. model podcast-notes" not in status or "cpu   recipe-site" not in status:
         # Usually the machine is short of free memory just now, and the scheduler is holding every job.
         raise RuntimeError("expected one model job and one test run going and one model job waiting:\n" + status)
     # `status` ends with a list of heavy apps on this machine that hold no claim. That list is about the
@@ -205,14 +205,14 @@ def compute_example(compute: Tool, home: Path) -> dict:
     status = status.split("\nNOT UNDER A CLAIM", 1)[0].rstrip()
     compute.session += ["$ compute status", status]
     status_session = compute.take()
-    for job in (lectures, tests, photos):   # withdraw the waiting one first so it never starts
+    for job in (episodes, tests, photos):   # withdraw the waiting one first so it never starts
         job.terminate()
-    waiting_notice = lectures.communicate(timeout=30)[1].strip().splitlines()[0]
+    waiting_notice = episodes.communicate(timeout=30)[1].strip().splitlines()[0]
     for job in (tests, photos):
         job.wait(timeout=30)
 
     (home / "grow.py").write_text(GROW)
-    asked = [*flags("codex/transcripts", "homework-helper", "stand-in job that keeps taking memory",
+    asked = [*flags("codex/transcripts", "podcast-notes", "stand-in job that keeps taking memory",
                     "model", "0.2", "5m", "1m"), "--result-file", "result.json", "--"]
     over = subprocess.run([*compute.argv, *asked, sys.executable, "grow.py"], env=compute.env, cwd=home,
                           capture_output=True, text=True, timeout=120)

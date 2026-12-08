@@ -12,30 +12,30 @@ The same exchange as commands. The agents type these; the person does not. Every
 
 ```console
 # Each assistant says hello when it starts work.
-$ bus hello --as codex/tests --project family-photos --doing 'writing tests for the upload form'
-m-2b5efe
+$ bus hello --as codex/tests --project recipe-site --doing 'writing tests for the upload form'
+m-b1ba05
 
-$ bus hello --as claude/website --project family-photos --doing 'building the photo gallery page'
-m-1f612c
+$ bus hello --as claude/website --project recipe-site --doing 'building the recipe search page'
+m-6d8fc5
 
 # Claude Code listens in the background. The command waits until a message arrives.
 $ bus wait --for claude/website --wake solo,kind:ask,kind:handoff,all,reply,mention
 
 # Codex asks before it changes a file Claude Code may be using. `send` prints the new message's id.
-$ bus send --from codex/tests --to claude/website --kind ask --project family-photos --subject 'Are you changing upload.js? I need to add a test hook there'
-m-beceed
+$ bus send --from codex/tests --to claude/website --kind ask --project recipe-site --subject 'Are you changing upload.js? I need to add a test hook there'
+m-539d4e
 
-# 0.6 s later, Claude Code's `wait` prints the message and exits.
-{"id":"m-beceed","at":"2026-12-08T10:51:27.724Z","from":"codex/tests","to":["claude/website"],"kind":"ask","subject":"Are you changing upload.js? I need to add a test hook there","project":"family-photos"}
+# 0.5 s later, Claude Code's `wait` prints the message and exits.
+{"id":"m-539d4e","at":"2026-12-08T11:02:52.383Z","from":"codex/tests","to":["claude/website"],"kind":"ask","subject":"Are you changing upload.js? I need to add a test hook there","project":"recipe-site"}
 
 # Codex listens for the answer, and Claude Code replies.
-$ bus send --from claude/website --to codex/tests --reply-to m-beceed --project family-photos --subject 'Not touching upload.js. Go ahead.'
-m-f247a4
+$ bus send --from claude/website --to codex/tests --reply-to m-539d4e --project recipe-site --subject 'Not touching upload.js. Go ahead.'
+m-65a4f5
 
 # The whole exchange, oldest first.
-$ bus thread m-beceed
-{"id":"m-beceed","at":"2026-12-08T10:51:27.724Z","from":"codex/tests","to":["claude/website"],"kind":"ask","subject":"Are you changing upload.js? I need to add a test hook there","project":"family-photos"}
-{"id":"m-f247a4","at":"2026-12-08T10:51:29.789Z","from":"claude/website","to":["codex/tests"],"kind":"ping","subject":"Not touching upload.js. Go ahead.","project":"family-photos","replyTo":"m-beceed"}
+$ bus thread m-539d4e
+{"id":"m-539d4e","at":"2026-12-08T11:02:52.383Z","from":"codex/tests","to":["claude/website"],"kind":"ask","subject":"Are you changing upload.js? I need to add a test hook there","project":"recipe-site"}
+{"id":"m-65a4f5","at":"2026-12-08T11:02:54.445Z","from":"claude/website","to":["codex/tests"],"kind":"ping","subject":"Not touching upload.js. Go ahead.","project":"recipe-site","replyTo":"m-539d4e"}
 ```
 
 `wait` and `thread` print one JSON object per line because their readers are programs. The agent turns them into sentences for the person, as in the picture.
@@ -95,10 +95,10 @@ In the recorded example, Claude Code is listening with the suggested terms when 
 
 ```console
 # A result sent to two assistants. Claude Code is listening, but only for messages that need it.
-$ bus send --from gemini/research --to claude/website,codex/tests --kind result --subject 'Volcano sources are in notes/sources.md: 14 found, 9 usable'
-m-6a729f
+$ bus send --from gemini/research --to claude/website,codex/tests --kind result --subject 'Hotel prices are in notes/hotels.md: 14 found, 9 within budget'
+m-c62a67
 bus: note: claude/website is listening with --wake solo,kind:ask,kind:handoff,all,reply,mention, which this message does not match; it goes to its backlog (address it alone, or use --kind ask or handoff, to wake it)
-bus: note: codex/tests is not listening now (last seen 2026-12-08T10:51:30.283Z); it sees this only when it next waits or reads its inbox
+bus: note: codex/tests is not listening now (last seen 2026-12-08T11:02:54.953Z); it sees this only when it next waits or reads its inbox
 ```
 
 ## Display titles
@@ -117,18 +117,18 @@ From the recorded example:
 
 ```console
 # Gemini says its work is waiting for the person.
-$ bus state --as gemini/research --state needs-user --note 'how long should the report be?'
-m-c6e04f
+$ bus state --as gemini/research --state needs-user --note 'which dates should I price?'
+m-0a25ae
 
 # Anyone can list what is waiting for them. One line per assistant; shown here one field per line.
 $ bus agents --state needs-user | python3 -m json.tool
 {
     "agent": "gemini/research",
-    "project": "homework-helper",
+    "project": "trip-budget",
     "projects": [
-        "homework-helper"
+        "trip-budget"
     ],
-    "doing": "collecting sources for a report on volcanoes",
+    "doing": "comparing hotel prices for the trip budget",
     "present": true,
     "title": null,
     "session": null,
@@ -136,15 +136,15 @@ $ bus agents --state needs-user | python3 -m json.tool
     "labelBy": null,
     "startedBy": null,
     "state": "needs-user",
-    "stateNote": "how long should the report be?",
-    "stateAt": "2026-12-08T10:51:31.606Z",
-    "lastHello": "2026-12-08T10:51:26.047Z",
+    "stateNote": "which dates should I price?",
+    "stateAt": "2026-12-08T11:02:56.261Z",
+    "lastHello": "2026-12-08T11:02:50.721Z",
     "lastSent": null,
     "lastWait": null,
     "lastRead": null,
     "waiting": false,
     "unread": 0,
-    "lastSeen": "2026-12-08T10:51:26.047Z",
+    "lastSeen": "2026-12-08T11:02:50.721Z",
     "titleSource": null
 }
 ```

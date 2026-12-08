@@ -25,7 +25,7 @@ If you run more than one AI assistant at a time:
 
 <sub>The answer is illustrative. The names, projects and states are what `bus agents` returned in the same run.</sub>
 
-**`compute` makes heavy jobs take turns.** Before loading an AI model or running a large build, an assistant asks for a turn and says how much memory the job needs. One model job runs at a time, and a job that grows past the memory it asked for, plus a 1 GB margin, is stopped before the Mac runs out.
+**`compute` makes heavy jobs take turns.** Before loading an AI model or running a large build, an assistant asks for a turn and says how much memory the job needs. One model job runs at a time, and a job that grows well past the memory it asked for is stopped before the Mac runs out.
 
 <img src="assets/how-the-scheduler-works.svg" alt="A board with three columns: Waiting, Running, and Finished or stopped. One AI-model job runs at a time while a test run goes beside it. The next AI-model job waits its turn and starts when the first finishes. It grows past the 4 GB it asked for plus a 1 GB margin and is stopped; its card reads: Stopped. Asked for 4 GB. Used over 5. Then the job after it starts." width="100%">
 
