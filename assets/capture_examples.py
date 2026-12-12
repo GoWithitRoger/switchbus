@@ -111,7 +111,7 @@ def bus_example(bus: Tool) -> dict:
     sent_at = time.monotonic()
     ask_id = bus.run("send", "--from", "codex/tests", "--to", "claude/website", "--kind", "ask",
                      "--project", "recipe-site",
-                     "--subject", "Are you changing upload.js? I need to add a test hook there").stdout.strip()
+                     "--subject", "Are you changing upload.js? I need to add a test hook there.").stdout.strip()
     delivered = listener.stdout.readline()
     seconds = round(time.monotonic() - sent_at, 1)
     listener.wait(timeout=10)

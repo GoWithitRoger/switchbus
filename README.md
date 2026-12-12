@@ -1,12 +1,24 @@
 # <img src="assets/icon.svg" alt="" width="40" align="absmiddle"> switchbus
 
-**Lets the AI coding assistants on your Mac see what each other are doing, message each other, and take turns on heavy work so the Mac doesn't freeze.**
+**switchbus lets the AI coding assistants on your Mac see what each other are doing, message each other, and take turns on heavy work so the Mac doesn't freeze.**
 
-Works with Claude Code (Terminal or desktop app), Codex, Gemini CLI and Antigravity. You set it up once; after that the assistants use it on their own. It runs entirely on your Mac, with no server and no account.
+Named for its two jobs (a shared bus for messages and a switch that lets heavy jobs take turns), it works with Claude Code (Terminal or desktop app), Codex, Gemini CLI, and Antigravity. You set it up once; after that the assistants use it on their own, entirely on your Mac, with no server and no account.
 
-<img src="assets/two-assistants.svg" alt="Two assistant windows side by side, Codex and Claude Code, working in the same project. Codex is about to change upload.js, so it first sends Claude Code a question through bus: Are you changing upload.js? I need to add a test hook there. Claude Code receives it within about a second and replies: Not touching upload.js. Go ahead. Codex carries on." width="100%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/two-assistants-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/two-assistants-light.svg">
+  <img src="assets/two-assistants-light.svg" alt="Two assistant windows side by side, Codex and Claude Code, working in the same project. Codex is about to change upload.js, so it first sends Claude Code a question through bus: Are you changing upload.js? I need to add a test hook there. Claude Code receives it within about a second and replies: Not touching upload.js. Go ahead. Codex carries on." width="100%">
+</picture>
 
 <sub>The yellow messages and the delivery time are real `bus` output; see [the same exchange as commands](docs/bus.md#what-it-looks-like). What each assistant says in its window is illustrative.</sub>
+
+## Why I built it and key calls
+
+I run Claude Code, Codex, and Antigravity in parallel across several projects on one 24 GB Mac, directing AI coding agents to write the code while I make the product and safety calls. Three decisions shaped it:
+
+- **Plain CLI commands, no server or MCP layer.** Every assistant already runs shell commands, so two dependency-free Python files work across every tool with no background daemon to keep alive and no protocol adapter to maintain.
+- **Kernel `flock` for liveness and GPU-inclusive hard memory limits.** Honor-system PID files went stale whenever an assistant crashed, and RAM-only checks missed Metal/MLX allocations on Apple Silicon unified memory until macOS froze. Kernel file locks (which release automatically when a process dies) and sampling macOS physical footprint (GPU included) plus resident size four times a second fixed both.
+- **Explicit human approval for anything risky.** Assistants act on each other's messages for local, reversible work (like editing a branch), while outward or irreversible actions (sending, pushing, publishing, deleting, spending) always require my own word.
 
 ## Why
 
@@ -21,13 +33,21 @@ If you run more than one AI assistant at a time:
 
 **`bus` lets assistants talk.** Each one announces which project it is on and what it is doing, checks who else is working before touching shared files, and messages the others when it finishes or needs something. Ask any assistant "who else is working right now?" and it will tell you.
 
-<img src="assets/who-is-working.svg" alt="In a Claude Code window you ask: who is working on this Mac right now? It answers that three assistants are working in two projects and that Gemini is waiting for you. Then it lists each one with its project, what it is doing and its state: Claude Code and Codex are working, and Gemini needs you to say how long a report should be." width="100%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/who-is-working-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/who-is-working-light.svg">
+  <img src="assets/who-is-working-light.svg" alt="In a Claude Code window you ask: who is working on this Mac right now? It answers that three assistants are working in two projects and that Gemini is waiting for you. Then it lists each one with its project, what it is doing, and its state: Claude Code and Codex are working on recipe-site, and Gemini is on trip-budget and asks: which dates should I price?" width="100%">
+</picture>
 
-<sub>The answer is illustrative. The names, projects and states are what `bus agents` returned in the same run.</sub>
+<sub>The answer is illustrative. The names, projects, and states are what `bus agents` returned in the same run.</sub>
 
-**`compute` makes heavy jobs take turns.** Before loading an AI model or running a large build, an assistant asks for a turn and says how much memory the job needs. One model job runs at a time, and a job that grows well past the memory it asked for is stopped before the Mac runs out.
+**`compute` makes heavy jobs take turns and cleans up orphans.** Before loading an AI model or running a large build, an assistant asks for a turn and says how much memory the job needs. One model job runs at a time, a job that grows past its declared limit is stopped before the Mac runs out, and any orphaned job left behind by a closed or crashed session is reaped automatically on the next `compute` command (or within a minute if you enable the optional cleanup job).
 
-<img src="assets/how-the-scheduler-works.svg" alt="A board with three columns: Waiting, Running, and Finished or stopped. One AI-model job runs at a time while a test run goes beside it. The next AI-model job waits its turn and starts when the first finishes. It grows past the 4 GB it asked for plus a 1 GB margin and is stopped; its card reads: Stopped. Asked for 4 GB. Used over 5. Then the job after it starts." width="100%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/how-the-scheduler-works-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/how-the-scheduler-works-light.svg">
+  <img src="assets/how-the-scheduler-works-light.svg" alt="A board with three columns: Waiting, Running, and Finished or stopped. One AI-model job runs at a time while a test run goes beside it. The next AI-model job waits its turn and starts when the first finishes. It grows past the 4 GB it asked for plus a 1 GB margin and is stopped; its card reads: Stopped. Asked for 4 GB. Used over 5. Then the job after it starts." width="100%">
+</picture>
 
 <sub>The board is illustrative. See [real `compute` output](docs/compute.md#what-it-looks-like) for jobs running and waiting, and for a stopped job.</sub>
 
@@ -67,17 +87,20 @@ Then start a new session in each assistant so it picks up its instructions. To r
 
 ## How it was built
 
-Both tools are single Python files with no dependencies, run as ordinary Terminal commands, so every assistant can use them without plug-ins. Details: [how `bus` works](docs/bus.md), [how `compute` works](docs/compute.md).
+Both tools are single Python files with no dependencies, run as ordinary Terminal commands, so every assistant can use them without plugins. Setup is a script (`install.py`) with `--dry-run` previews, automatic backups, and `uninstall`, rather than steps an assistant improvises. Details: [how `bus` works](docs/bus.md), [how `compute` works](docs/compute.md).
 
-Decisions:
-- **No server.** Nothing has to keep running in the background.
-- **macOS tracks who is alive.** Each listening assistant or running job holds a lock the system releases when it exits, so a crashed session never blocks anyone.
-- **Limits are enforced, not trusted.** `compute` measures each job four times a second, graphics memory included.
-- **Setup is a script with a dry run and an undo**, not instructions an assistant improvises.
+Left out on purpose: messaging between computers, a web dashboard, and passwords between assistants (they all run as you on one machine).
 
-Left out on purpose: messaging between computers, a web dashboard, and passwords between assistants (they all run as you).
+## Try the 5-second demo and tests
 
-`python3 demo/demo.py` checks both tools in temporary folders. The tests start real processes, with nothing mocked; the commands are in [AGENTS.md](AGENTS.md).
+Everything runs against real processes in temporary folders (nothing is mocked and `~/.agents` is never touched):
+
+```sh
+python3 demo/demo.py                              # 5-second end-to-end check of bus and compute
+python3 -m unittest discover -s tests -v          # installer dry-run, backup, and uninstall tests
+python3 -m unittest discover -s bus/tests -v      # real-process bus tests (~30 s)
+python3 -m unittest discover -s compute/tests -v  # real-process scheduler tests (~70 s, macOS only)
+```
 
 ## Limits
 
@@ -87,7 +110,9 @@ Left out on purpose: messaging between computers, a web dashboard, and passwords
 
 ## About
 
-I built this for my own Mac, where Claude Code, Codex and Antigravity work on several projects at once. I directed AI coding agents to write the code, tests and documentation, and made the product decisions. It has one user so far: me.
+I built this for my own Mac, where Claude Code, Codex, and Antigravity work on several projects at once. I directed AI coding agents to write the code, tests, and documentation, and made the product decisions. It has one user so far: me.
+
+For the companion operating rules, model-routing policy, and worker briefs I use alongside `switchbus`, see [agent-operating-notes](https://github.com/GoWithitRoger/agent-operating-notes).
 
 | Folder | Contents |
 |---|---|
@@ -97,4 +122,4 @@ I built this for my own Mac, where Claude Code, Codex and Antigravity work on se
 | [`demo/`](demo/), `tests/` | The demo, and tests for setup |
 | `assets/` | Pictures, the script that draws them, and the script that records the real output they show |
 
-MIT licence. See [LICENSE](LICENSE).
+MIT License. See [LICENSE](LICENSE).

@@ -127,7 +127,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(second.wait(timeout=20), 0)
         order = [e["event"] for e in self.ledger() if e["event"] in ("granted", "ended")]
         self.assertEqual(order, ["granted", "ended", "granted", "ended"])  # never two model jobs at once
-        self.assertEqual(self.events("yield_requested"), [])  # equal priority never pre-empts
+        self.assertEqual(self.events("yield_requested"), [])  # equal priority never preempts
 
     def test_dead_holder_is_reaped_and_its_job_killed(self) -> None:
         holder = self.start("run", *self.claim_flags(), "--", "sleep", "60")

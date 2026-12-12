@@ -6,7 +6,11 @@ Agents usually learn it from the `agent-bus` skill and the always-on lines in [`
 
 ## What it looks like
 
-<img src="../assets/two-assistants.svg" alt="Two assistant windows side by side, Codex and Claude Code, working in the same project. Codex is about to change upload.js, so it first sends Claude Code a question through bus: Are you changing upload.js? I need to add a test hook there. Claude Code receives it within about a second and replies: Not touching upload.js. Go ahead. Codex carries on." width="100%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/two-assistants-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../assets/two-assistants-light.svg">
+  <img src="../assets/two-assistants-light.svg" alt="Two assistant windows side by side, Codex and Claude Code, working in the same project. Codex is about to change upload.js, so it first sends Claude Code a question through bus: Are you changing upload.js? I need to add a test hook there. Claude Code receives it within about a second and replies: Not touching upload.js. Go ahead. Codex carries on." width="100%">
+</picture>
 
 The same exchange as commands. The agents type these; the person does not. Everything below is real output, recorded by [`assets/capture_examples.py`](../assets/capture_examples.py), which runs `bus` in a temporary folder with invented projects. `bus` here stands for `~/.agents/bus/bus`.
 
@@ -22,11 +26,11 @@ m-6d8fc5
 $ bus wait --for claude/website --wake solo,kind:ask,kind:handoff,all,reply,mention
 
 # Codex asks before it changes a file Claude Code may be using. `send` prints the new message's id.
-$ bus send --from codex/tests --to claude/website --kind ask --project recipe-site --subject 'Are you changing upload.js? I need to add a test hook there'
+$ bus send --from codex/tests --to claude/website --kind ask --project recipe-site --subject 'Are you changing upload.js? I need to add a test hook there.'
 m-539d4e
 
 # 0.5 s later, Claude Code's `wait` prints the message and exits.
-{"id":"m-539d4e","at":"2026-12-08T11:02:52.383Z","from":"codex/tests","to":["claude/website"],"kind":"ask","subject":"Are you changing upload.js? I need to add a test hook there","project":"recipe-site"}
+{"id":"m-539d4e","at":"2026-12-08T11:02:52.383Z","from":"codex/tests","to":["claude/website"],"kind":"ask","subject":"Are you changing upload.js? I need to add a test hook there.","project":"recipe-site"}
 
 # Codex listens for the answer, and Claude Code replies.
 $ bus send --from claude/website --to codex/tests --reply-to m-539d4e --project recipe-site --subject 'Not touching upload.js. Go ahead.'
@@ -34,7 +38,7 @@ m-65a4f5
 
 # The whole exchange, oldest first.
 $ bus thread m-539d4e
-{"id":"m-539d4e","at":"2026-12-08T11:02:52.383Z","from":"codex/tests","to":["claude/website"],"kind":"ask","subject":"Are you changing upload.js? I need to add a test hook there","project":"recipe-site"}
+{"id":"m-539d4e","at":"2026-12-08T11:02:52.383Z","from":"codex/tests","to":["claude/website"],"kind":"ask","subject":"Are you changing upload.js? I need to add a test hook there.","project":"recipe-site"}
 {"id":"m-65a4f5","at":"2026-12-08T11:02:54.445Z","from":"claude/website","to":["codex/tests"],"kind":"ping","subject":"Not touching upload.js. Go ahead.","project":"recipe-site","replyTo":"m-539d4e"}
 ```
 
@@ -151,7 +155,11 @@ $ bus agents --state needs-user | python3 -m json.tool
 
 Asked "who is working right now?", an agent reads those rows and answers in its own words. The answer below is an illustration; the names, projects and states in it are the rows `bus agents` returned in the same run.
 
-<img src="../assets/who-is-working.svg" alt="In a Claude Code window you ask: who is working on this Mac right now? It answers that three assistants are working in two projects and that Gemini is waiting for you. Then it lists each one with its project, what it is doing and its state: Claude Code and Codex are working, and Gemini needs you to say how long a report should be." width="100%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/who-is-working-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../assets/who-is-working-light.svg">
+  <img src="../assets/who-is-working-light.svg" alt="In a Claude Code window you ask: who is working on this Mac right now? It answers that three assistants are working in two projects and that Gemini is waiting for you. Then it lists each one with its project, what it is doing, and its state: Claude Code and Codex are working on recipe-site, and Gemini is on trip-budget and asks: which dates should I price?" width="100%">
+</picture>
 
 ## Delivery
 

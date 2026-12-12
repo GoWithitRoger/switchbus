@@ -4,7 +4,7 @@
 Run: python3 assets/make_graphics.py
 Writes icon.svg (512 x 512) and banner.svg (1280 x 640) beside this file.
 
-The mark is one line bent into an S: two agents at its ends, and a switch point
+The mark is one line bent into an S: two assistants at its ends, and a switch point
 in the middle where the line changes direction.
 """
 
@@ -30,11 +30,11 @@ DEFS = f"""<defs>
 
 
 def mark(transform: str = "") -> str:
-    def node(x: int, y: int, colour: str) -> str:
+    def node(x: int, y: int, color: str) -> str:
         return (
             f'<circle cx="{x}" cy="{y}" r="34" fill="{INK}"/>'
             f'<circle cx="{x}" cy="{y}" r="25" fill="{LINE}"/>'
-            f'<circle cx="{x}" cy="{y}" r="10" fill="{colour}"/>'
+            f'<circle cx="{x}" cy="{y}" r="10" fill="{color}"/>'
         )
 
     return f"""<g transform="{transform}" fill="none" stroke-linecap="round">
@@ -60,13 +60,13 @@ def icon() -> str:
 def banner() -> str:
     mono = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
     sans = "-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="switchbus: a message bus and a compute scheduler for AI coding agents">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="switchbus: a message bus and a compute scheduler for AI coding assistants">
   {DEFS}
   <rect width="1280" height="640" fill="url(#bg)"/>
   {mark("translate(70 64)")}
   <text x="560" y="312" font-family="{mono}" font-size="108" font-weight="700" fill="{LINE}">switch<tspan fill="{ACCENT}">bus</tspan></text>
   <text x="564" y="378" font-family="{sans}" font-size="31" fill="{LINE}" fill-opacity="0.8">A message bus and a compute scheduler</text>
-  <text x="564" y="420" font-family="{sans}" font-size="31" fill="{LINE}" fill-opacity="0.8">for AI coding agents sharing one machine</text>
+  <text x="564" y="420" font-family="{sans}" font-size="31" fill="{LINE}" fill-opacity="0.8">for AI coding assistants sharing one machine</text>
 </svg>
 """
 

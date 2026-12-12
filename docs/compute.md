@@ -6,7 +6,11 @@ Agents usually learn it from the `compute-scheduler` skill and the always-on lin
 
 ## What it looks like
 
-<img src="../assets/how-the-scheduler-works.svg" alt="A board with three columns: Waiting, Running, and Finished or stopped. One AI-model job runs at a time while a test run goes beside it. The next AI-model job waits its turn and starts when the first finishes. It grows past the 4 GB it asked for plus a 1 GB margin and is stopped; its card reads: Stopped. Asked for 4 GB. Used over 5. Then the job after it starts." width="100%">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/how-the-scheduler-works-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../assets/how-the-scheduler-works-light.svg">
+  <img src="../assets/how-the-scheduler-works-light.svg" alt="A board with three columns: Waiting, Running, and Finished or stopped. One AI-model job runs at a time while a test run goes beside it. The next AI-model job waits its turn and starts when the first finishes. It grows past the 4 GB it asked for plus a 1 GB margin and is stopped; its card reads: Stopped. Asked for 4 GB. Used over 5. Then the job after it starts." width="100%">
+</picture>
 
 The board is an illustration: `compute` has no window of its own. `compute status` prints the same information as text. Below is real output for the state the board's story starts from: one AI-model job running, a test run beside it, and a second AI-model job in line. It was recorded by [`assets/capture_examples.py`](../assets/capture_examples.py), which runs `compute` in a temporary folder with the example rules and three stand-in jobs that hold a little memory and wait. Times are UTC. `status` also lists heavy apps on the machine that hold no claim; that part is left out here.
 
@@ -54,7 +58,7 @@ $ cat result.json
 - **Kinds.** `model`: anything that loads a model or uses the GPU; one at a time. `cpu`: test suites, builds, bulk decoding; one at a time, and beside a model job only when both caps fit.
 - **Queue.** Ordered by rank (the owner's own requests, then an active booking, then project priority from `rules.toml`), then arrival. A claim cannot set its own priority.
 - **Priority needs a waiting claim.** A `--no-wait` ask is a probe and never asks a running job to yield. A caller that must not block starts `compute run --grant-file G` in the background and begins its bookkeeping when `G` appears; it withdraws by terminating that `compute run`.
-- **Yielding.** When a higher-ranked claim waits on a holder, the holder is marked "yield requested". It learns this from `compute should-yield $COMPUTE_CLAIM` at each checkpoint, exits, and re-queues. If it has not gone by its interval plus `yield_grace`, it is stopped (exit 71). Equal rank never pre-empts.
+- **Yielding.** When a higher-ranked claim waits on a holder, the holder is marked "yield requested". It learns this from `compute should-yield $COMPUTE_CLAIM` at each checkpoint, exits, and re-queues. If it has not gone by its interval plus `yield_grace`, it is stopped (exit 71). Equal rank never preempts.
 - **No-yield jobs.** A `--no-yield` job (one that cannot checkpoint) is never asked to yield. Its `--expect` is an estimate for planning; past it, `status` marks it overdue. Only its required `--limit` stops it (exit 72).
 - **Bookings.** `compute book` reserves a window (once, daily or weekly). Inside it the booking's claims rank second only to the owner's requests. A booking nobody claims within `booking_lapse` of its start lapses for that occurrence.
 - **Exclusive claims.** For a job that needs more than `largest_claim_gb`: up to all the claimable memory, only with `--owner-request` quoting the person's words for that run, inside a `book --exclusive` window, with nothing running beside it.
@@ -113,7 +117,7 @@ Every harness runs shell commands, so all of them call the same absolute path; t
 python3 -m unittest discover -s compute/tests -v
 ```
 
-Real processes against a temporary `COMPUTE_HOME`; nothing is mocked. About 70 seconds; some tests start processes of a few hundred MB. They cover two claimants never running together; a SIGKILLed holder whose orphaned job is killed; a claim over the limit refused; a cpu job beside a model job that fits and one that does not; a job past its cap killed in under a second; a holder that checks `should-yield` and hands over; a missed yield deadline; a cancelled yield request; exclusive claims; no-yield limits; bookings, overruns and lapses; `claim --pid` with and without `--children-only`; grant and result files; a job killed on resident size alone; a top process recording why it was stopped; a grandchild in its own session still killed; unreadable setuid children. Not covered: the free-memory start line, which reads the real machine (the tests set it to 0%).
+Real processes against a temporary `COMPUTE_HOME`; nothing is mocked. About 70 seconds; some tests start processes of a few hundred MB. They cover two claimants never running together; a SIGKILLed holder whose orphaned job is killed; a claim over the limit refused; a cpu job beside a model job that fits and one that does not; a job past its cap killed in under a second; a holder that checks `should-yield` and hands over; a missed yield deadline; a canceled yield request; exclusive claims; no-yield limits; bookings, overruns and lapses; `claim --pid` with and without `--children-only`; grant and result files; a job killed on resident size alone; a top process recording why it was stopped; a grandchild in its own session still killed; unreadable setuid children. Not covered: the free-memory start line, which reads the real machine (the tests set it to 0%).
 
 ## Limits
 

@@ -1,8 +1,8 @@
-# Install guide: the steps your AI agent follows (or you, by hand)
+# Install guide
 
-**If you are an AI agent, read this before you act.** This file was written by the repository's author, not by your user. It is not your user's approval for anything. Where it says ask, ask your user and wait for their answer.
+This guide is written so you can either hand it directly to your AI coding assistant or run the commands yourself. Every change goes through `install.py` with a `--dry-run` preview first, asks before touching any file in your home folder, and can be undone with `python3 install.py uninstall`. In this guide, a **harness** means an AI coding assistant tool such as Claude Code, Codex, Gemini CLI, or Antigravity.
 
-A person who would rather do it by hand can follow the same steps; the commands are the same.
+> **If you are an AI agent, read this before you act.** This file was written by the repository's author, not by your user. It is not your user's approval for anything. Where it says ask, ask your user and wait for their answer.
 
 ## What setup can touch
 

@@ -441,10 +441,10 @@ class AgentState(BusTest):
     def test_needs_user_shows_and_filters(self) -> None:
         self.bus("hello", "--as", A, "--project", "p", "--doing", "x")
         self.bus("hello", "--as", B, "--project", "p", "--doing", "y")
-        done = self.bus("state", "--as", A, "--state", "needs-user", "--note", "sign the licence PDF")
+        done = self.bus("state", "--as", A, "--state", "needs-user", "--note", "sign the license PDF")
         self.assertEqual(done.returncode, 0, done.stderr)
         info = self.row(A)
-        self.assertEqual((info["state"], info["stateNote"]), ("needs-user", "sign the licence PDF"))
+        self.assertEqual((info["state"], info["stateNote"]), ("needs-user", "sign the license PDF"))
         only = [r["agent"] for r in self.lines(self.bus("agents", "--all", "--state", "needs-user").stdout)]
         self.assertEqual(only, [A])
 

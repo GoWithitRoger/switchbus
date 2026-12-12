@@ -43,7 +43,7 @@ When a higher-priority claim is waiting, a checkpointing job is asked to yield. 
 ~/.agents/compute/compute should-yield "$COMPUTE_CLAIM" && exit_cleanly_and_requeue
 ```
 
-A job that has not gone by its checkpoint interval plus the grace in `rules.toml` is stopped (exit 71). Equal priority never pre-empts.
+A job that has not gone by its checkpoint interval plus the grace in `rules.toml` is stopped (exit 71). Equal priority never preempts.
 
 ## A process that is already running
 

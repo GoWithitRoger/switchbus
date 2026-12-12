@@ -4,18 +4,25 @@
 Run: python3 assets/make_pictures.py
 Writes, beside this file:
   two-assistants.svg            two assistants exchange a question and an answer through `bus`
+  two-assistants-light.svg      same, locked to light colors for GitHub's <picture> theme toggle
+  two-assistants-dark.svg       same, locked to dark colors for GitHub's <picture> theme toggle
   who-is-working.svg            what an assistant tells you when you ask who is working
+  who-is-working-light.svg      same, locked to light colors
+  who-is-working-dark.svg       same, locked to dark colors
   how-the-scheduler-works.svg   heavy jobs moving across a board: waiting, running, finished or stopped
+  how-the-scheduler-works-light.svg
+  how-the-scheduler-works-dark.svg
 
 The message text, agent names, projects and states are read from examples.json,
 which capture_examples.py records by running the real `bus` and `compute`. What an
 assistant says in its own window, and the board of jobs, are illustrations.
 
-Each file is a plain image: no script, no fonts or links to fetch. Colours follow
-the reader's light or dark setting (`prefers-color-scheme`), and every picture has
-its own background, so it reads on either GitHub theme. Motion is SMIL. Nothing
-is ever hidden to make the motion work, so a picture caught at any moment, or
-shown where animation does not play, is still complete.
+Each file is a plain image: no script, no fonts or links to fetch. Base SVGs follow
+the reader's light or dark setting (`prefers-color-scheme`), while the `-light` and
+`-dark` variants lock one palette so GitHub's manual theme toggle renders the matching
+theme via `<picture>`. Every picture has its own background, so it reads on either
+GitHub theme. Motion is SMIL. Nothing is ever hidden to make the motion work, so a
+picture caught at any moment, or shown where animation does not play, is still complete.
 
 One unit in a picture is one pixel at the README's full width (830 px). Keep text
 at 12 units or more.
@@ -32,7 +39,7 @@ SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, A
 MONO = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace"
 
 # name: (light, dark). Used as class="f-name" (fill) and class="s-name" (stroke).
-COLOURS = {
+COLORS = {
     "bg": ("#ffffff", "#0d1117"), "frame": ("#d1d9e0", "#3d444d"),
     "panel": ("#f6f8fa", "#151b23"), "card": ("#ffffff", "#212830"), "line": ("#d1d9e0", "#3d444d"),
     "ink": ("#1f2328", "#f0f6fc"), "dim": ("#59636e", "#9198a1"), "slot": ("#b7c0c9", "#4a525c"),
@@ -49,12 +56,16 @@ EASE = "0.4 0 0.2 1"
 Keys = list[tuple[float, object]]  # (seconds, value) pairs; a value is a number or an "x y" string
 
 
-def style() -> str:
+def style(theme: str = "auto") -> str:
     def rules(index: int) -> str:
-        return "".join(f".f-{n}{{fill:{c[index]}}}.s-{n}{{stroke:{c[index]}}}" for n, c in COLOURS.items())
+        return "".join(f".f-{n}{{fill:{c[index]}}}.s-{n}{{stroke:{c[index]}}}" for n, c in COLORS.items())
 
-    return (f"<style>text{{font-family:{SANS}}}.mono{{font-family:{MONO}}}.b{{font-weight:600}}"
-            f".i{{font-style:italic}}{rules(0)}@media (prefers-color-scheme:dark){{{rules(1)}}}</style>")
+    base = f"<style>text{{font-family:{SANS}}}.mono{{font-family:{MONO}}}.b{{font-weight:600}}.i{{font-style:italic}}"
+    if theme == "light":
+        return f"{base}{rules(0)}</style>"
+    if theme == "dark":
+        return f"{base}{rules(1)}</style>"
+    return f"{base}{rules(0)}@media (prefers-color-scheme:dark){{{rules(1)}}}</style>"
 
 
 def esc(words: str) -> str:
@@ -110,18 +121,21 @@ class Loop:
 
 
 def picture(name: str, height: int, label: str, parts: list[str]) -> None:
-    """Write one SVG: a bordered card on its own background, with `label` as its accessible name."""
+    """Write an adaptive SVG plus dedicated -light and -dark variants for GitHub's <picture> theme toggle."""
     body = "\n".join(parts)
-    (HERE / name).write_text(
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" width="{WIDTH}" height="{height}" '
-        f'role="img" aria-label="{esc(label)}">\n<title>{esc(label)}</title>\n{style()}\n'
-        f'<rect x="0.5" y="0.5" width="{WIDTH - 1}" height="{height - 1}" rx="12" class="f-bg s-frame"/>\n'
-        f"{body}\n</svg>\n")
-    print(f"wrote {name}")
+    stem = Path(name).stem
+    variants = [(name, "auto"), (f"{stem}-light.svg", "light"), (f"{stem}-dark.svg", "dark")]
+    for filename, theme in variants:
+        (HERE / filename).write_text(
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" width="{WIDTH}" height="{height}" '
+            f'role="img" aria-label="{esc(label)}">\n<title>{esc(label)}</title>\n{style(theme)}\n'
+            f'<rect x="0.5" y="0.5" width="{WIDTH - 1}" height="{height - 1}" rx="12" class="f-bg s-frame"/>\n'
+            f"{body}\n</svg>\n")
+        print(f"wrote {filename}")
 
 
 def who(agent: str) -> tuple[str, str]:
-    """'codex/tests' -> ('codex', 'Codex'): the colour key and the display name of its harness."""
+    """'codex/tests' -> ('codex', 'Codex'): the color key and the display name of its harness."""
     key = agent.split("/")[0]
     return key, ASSISTANTS[key]
 
@@ -207,16 +221,17 @@ def two_assistants(examples: dict) -> None:
         said(left, top + 350, w, [f"{answerer_name} says go ahead.", "Adding the test hook now."], loop, 9.4, 12.6),
         meanwhile(right, top + 350, ["Back to the search page."]),
     ]
+    ask_subject = ask["subject"].rstrip(".")
     picture("two-assistants.svg", top + h + 16, (
         f"Two assistant windows side by side. {asker_name} is about to change a file, sees that {answerer_name} is "
-        f"working in the same project, and sends it a question through bus: {ask['subject']}. {answerer_name} "
+        f"working in the same project, and sends it a question through bus: {ask_subject}. {answerer_name} "
         f"receives it within about a second and replies: {reply['subject']} {asker_name} carries on."), parts)
 
 
 # ---------------------------------------------------------------- who-is-working.svg
 
 def state_words(row: dict) -> tuple[str, str]:
-    """An agent's `bus agents` row -> (words, colour)."""
+    """An agent's `bus agents` row -> (words, color)."""
     if row["state"] == "needs-user":
         return "needs you", "warn"
     words = row["state"] or "no state given"
@@ -251,14 +266,14 @@ def who_is_working(examples: dict) -> None:
     y = top + 142
     for row, row_height in zip(rows, heights):
         row_key, row_name = who(row["agent"])
-        words, colour = state_words(row)
+        words, color = state_words(row)
         parts += [
             rect(x + 14, y, w - 28, row_height, "card", "line", 8),
             f'<circle cx="{x + 32}" cy="{y + 17}" r="5" class="f-{row_key}"/>',
             text(x + 44, y + 22, row_name, 13.5, cls="b"),
             text(x + 160, y + 22, row["project"], 13, "dim", "mono"),
             text(x + 310, y + 22, row["doing"], 13.5),
-            text(x + w - 30, y + 22, words, 13.5, colour, "b", "end"),
+            text(x + w - 30, y + 22, words, 13.5, color, "b", "end"),
         ]
         if row_height > 34:
             parts.append(text(x + 310, y + 41, f"It asks: “{row['stateNote']}”", 13.5, "warn"))
@@ -324,7 +339,7 @@ def job_card(loop: Loop, key: str, title: str, kind: str, asked: float, path: Ke
             + rect(BAR_X, 57, BAR_W, 8, "glow", rx=4)
             + rect(BAR_X, 57, within[0][1], 8, "bar", rx=4, inner=loop.animate("width", within))
             + rect(BAR_X + mark, 57, over[0][1], 8, "stop", inner=loop.animate("width", over))
-            + rect(BAR_X + mark - 1, 52, 2, 23, "ink")                     # the mark, labelled just below
+            + rect(BAR_X + mark - 1, 52, 2, 23, "ink")                     # the mark, labeled just below
             + text(BAR_X + mark - 5, 86, f"asked for {asked:g} GB", 12, "ink", anchor="end"), running))
     if finished:
         tick = ('<path d="M17 66 l4 4 l7 -9" fill="none" class="s-ok" stroke-width="2.2" stroke-linecap="round" '
