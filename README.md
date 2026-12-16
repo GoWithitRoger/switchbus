@@ -112,8 +112,6 @@ python3 -m unittest discover -s compute/tests -v  # real-process scheduler tests
 
 I built this for my own Mac, where Claude Code, Codex, and Antigravity work on several projects at once. I directed AI coding agents to write the code, tests, and documentation, and made the product decisions. It has one user so far: me.
 
-For the companion operating rules, model-routing policy, and worker briefs I use alongside `switchbus`, see [how-i-direct-ai-agents](https://github.com/GoWithitRoger/how-i-direct-ai-agents).
-
 | Folder | Contents |
 |---|---|
 | [`docs/`](docs/) | Install guide and how each tool works |
