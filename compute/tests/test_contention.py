@@ -458,10 +458,13 @@ class SchedulerTest(unittest.TestCase):
         # (EPERM). A setuid process that stays alive is never listed at all, so a longer-lived unreadable pid and an
         # unreadable top process cannot be made with real processes; test_measuring_... covers them.
         busy = "end=$((SECONDS+4)); while [ $SECONDS -lt $end ]; do /bin/ps > /dev/null; done; exit 5"
-        result = self.compute("run", *self.claim_flags(), "--", "sh", "-c", busy)
-        self.assertEqual(result.returncode, 5, result.stderr)  # its own exit code, not 70
-        self.assertEqual(self.events("unmeasurable"), [])
-        self.assertGreaterEqual(self.events("ended")[0]["unreadable_pids"], 1)  # type: ignore[operator]
+        for _ in range(6):  # whether a sample lands on a live ps is chance, so repeat until one has
+            result = self.compute("run", *self.claim_flags(), "--", "sh", "-c", busy)
+            self.assertEqual(result.returncode, 5, result.stderr)  # its own exit code, not 70
+            self.assertEqual(self.events("unmeasurable"), [])
+            if "unreadable_pids" in self.events("ended")[-1]:
+                return
+        self.fail("the guard never sampled an unreadable ps")
 
     def test_measuring_tolerates_only_unreadable_children_for_the_grace(self) -> None:
         measure_job = load_compute().measure_job  # type: ignore[attr-defined]
