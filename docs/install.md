@@ -12,8 +12,9 @@ This guide is written so you can either hand it directly to your AI coding assis
 | The bus's message log and read cursors | `~/.agents/bus/` | First use |
 | The scheduler's rules and state | `~/.agents/compute/rules.toml`, `~/.agents/compute/state/` | Step 4 and first use |
 | Always-on instruction lines, one marked block per file | `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, two files in `~/.gemini/config/rules/` | Step 6, only with a yes per file |
-| Links to two skills | `~/.agents/skills/`, `~/.claude/skills/` | Step 7 |
-| An optional background job | `~/Library/LaunchAgents/local.switchbus.compute-reaper.plist` | Step 8, only with a yes |
+| Session hooks, merged into each harness's own settings file | `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/settings.json`, `~/.gemini/config/hooks.json` | Step 7, only with a yes per harness |
+| Links to two skills | `~/.agents/skills/`, `~/.claude/skills/` | Step 8 |
+| An optional background job | `~/Library/LaunchAgents/local.switchbus.compute-reaper.plist` | Step 9, only with a yes |
 | A record of all of the above, and backups | `~/.agents/switchbus/` | Every step |
 
 Nothing is installed system-wide. Nothing is downloaded after the clone. No `sudo`.
@@ -22,7 +23,7 @@ Nothing is installed system-wide. Nothing is downloaded after the clone. No `sud
 
 1. Every change goes through `install.py`. Do not edit instruction files, plists or `rules.toml` by hand.
 2. Before each changing step, run it with `--dry-run` and show your user the output.
-3. Stop and ask at the four stops below, and whenever `install.py` exits 1 (`STOPPED: ...`). Show the message.
+3. Stop and ask at the five stops below, and whenever `install.py` exits 1 (`STOPPED: ...`). Show the message.
 4. Never:
    - add instruction lines to a file without showing the exact text and getting a yes for that file;
    - install the background job without a yes;
@@ -109,7 +110,26 @@ python3 install.py harness --add claude,codex
 
 The installer backs up each file first and adds one block between `<!-- switchbus: start -->` and `<!-- switchbus: end -->`. Offer a smaller first step if your user hesitates: they can paste the block from `agent-instructions/always-on/` into one project's `AGENTS.md` and try it there before going machine-wide.
 
-### 7. Link the skills
+### 7. Stop 4: session hooks (optional)
+
+Explain in two sentences: with these hooks, each harness writes one record to the bus when a session starts and, where the harness allows it, when it ends, so `bus agents` and `bus activity` show every session even if the agent never says hello. A record holds ids, the harness, a project name and times; never a prompt, a path or a transcript. Ask per harness.
+
+```sh
+python3 install.py hooks --add claude,codex,gemini,antigravity --dry-run
+```
+
+Show your user each hook and its file. Add only the ones they approve, for example:
+
+```sh
+python3 install.py hooks --add claude,codex
+```
+
+The installer backs up each settings file, adds its entries next to the ones already there, and changes nothing else in it. It stops, changing nothing, if a settings file is not plain JSON (a comment in it, for example); then show your user the dry-run output and let them add the entries by hand. Tell your user:
+- **Codex** runs a new hook only after they trust it: they open `codex`, type `/hooks`, and approve the two switchbus entries. You cannot do this for them.
+- **Antigravity** has no session-end hook, so its finished conversations show as quiet, not as left.
+- Sessions already open are recorded when they are next resumed.
+
+### 8. Link the skills
 
 ```sh
 python3 install.py skills --dry-run
@@ -118,7 +138,7 @@ python3 install.py skills
 
 Links `agent-instructions/skills/agent-bus` and `agent-instructions/skills/compute-scheduler` into `~/.agents/skills/` (Codex, Gemini CLI) and `~/.claude/skills/` (Claude Code). Existing folders with those names are left alone.
 
-### 8. Stop 4: background job (optional, default no)
+### 9. Stop 5: background job (optional, default no)
 
 Explain in two sentences: without it, a job whose `compute run` was killed is cleaned up by the next `compute` command; with it, within a minute. It is a launchd job that runs `compute reap` every 60 seconds. Ask. Only on a yes:
 
@@ -127,14 +147,20 @@ python3 install.py reaper --add --dry-run
 python3 install.py reaper --add
 ```
 
-### 9. Check the real install
+### 10. Check the real install
 
 ```sh
 ~/.agents/bus/bus status
 ~/.agents/compute/compute status
 ```
 
-### 10. Report
+If you added hooks, start a new session in one harness and check that it appears:
+
+```sh
+~/.agents/bus/bus activity --since 1h
+```
+
+### 11. Report
 
 Tell your user:
 - what was installed and where, and each file changed with its backup;
@@ -150,4 +176,4 @@ python3 install.py uninstall --dry-run
 python3 install.py uninstall
 ```
 
-It undoes what the manifest records: unloads the background job, removes the instruction blocks (each file returns to what it was), the skill links and the launchers. It stops without changing anything if a block was edited by hand. It leaves `rules.toml`, the message log and the scheduler's ledger in place and prints their paths; deleting them is the person's own step.
+It undoes what the manifest records: unloads the background job, removes the instruction blocks (each file returns to what it was), the session hooks (a settings file not edited since is put back byte for byte; otherwise only the switchbus entries come out), the skill links and the launchers. It stops without changing anything if a block was edited by hand. It leaves `rules.toml`, the message log and the scheduler's ledger in place and prints their paths; deleting them is the person's own step.

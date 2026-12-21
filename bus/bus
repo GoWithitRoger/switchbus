@@ -18,12 +18,15 @@ import json
 import os
 import re
 import secrets
+import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -43,11 +46,18 @@ KINDS = ("ping", "ask", "result", "handoff")
 REFS_MAX = 8  # paths per message
 PRESENCE = ("hello", "bye")  # records of an agent arriving or leaving; never delivered
 LABEL = "label"  # a record attaching a display title, session id or app to an agent; never delivered
-LABEL_FIELDS = ("title", "session", "app")  # what hello and label can carry
+LABEL_FIELDS = ("title", "session", "app", "where")  # what hello and label can carry
+WHERE = ("this-machine", "claude-ai-chat", "cloud-task", "other-machine")  # where an agent runs
 TITLE_MAX = 200  # characters
 STATE = "state"  # a record of what an agent is doing or needing now; never delivered
 STATES = ("working", "idle", "blocked", "needs-user")
-QUIET = (LABEL, STATE)  # record kinds that are bookkeeping, not messages
+SESSION = "session"  # written by app hooks when a session starts or ends; never delivered
+QUIET = (LABEL, STATE, SESSION)  # record kinds that are bookkeeping, not messages
+HARNESSES = ("claude", "codex", "gemini", "antigravity")  # apps whose hooks write session records
+ACTIVE_S = 2 * 3600  # seen within this long: "active"; after that "quiet"
+PRESENT_S = 24 * 3600  # not seen for this long and not listening: no longer present
+HOOK_LOCK_S = 2.0  # how long a hook waits for the lock before giving up
+HOOK_DEADLINE_S = 2.5  # hard limit for a whole hook run (Codex stops a SessionEnd hook at 3 s)
 SLUG_PATTERN = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")  # project names
 PROJECT_PREFIX = "project:"
 ACTIVE_DEFAULT = "24h"  # `agents` hides agents not seen within this long
@@ -115,10 +125,22 @@ class Home:
             folder.mkdir(mode=0o700, exist_ok=True)
 
     @contextlib.contextmanager
-    def locked(self) -> Iterator[None]:
+    def locked(self, timeout: float | None = None) -> Iterator[None]:
+        """Hold the bus lock. With a timeout, raise TimeoutError instead of waiting longer than that."""
         descriptor = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            if timeout is None:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            else:
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"the bus lock stayed busy for {timeout:g}s") from None
+                        time.sleep(0.01)
             yield
         finally:
             os.close(descriptor)
@@ -147,6 +169,15 @@ class Home:
                                    "nothing was skipped, fix or move the file")
             messages.append(message)
         return messages
+
+    def check_tail(self) -> None:
+        """Raise ValueError when the log's last line is cut off, without reading the whole log.
+        CONSTRAINT: caller holds the lock."""
+        with contextlib.suppress(FileNotFoundError), self.log_path.open("rb") as log:
+            if log.seek(0, os.SEEK_END):
+                log.seek(-1, os.SEEK_END)
+                if log.read(1) != b"\n":
+                    raise ValueError("the log's last line is cut off; nothing was added")
 
     def append(self, message: Message) -> None:
         """One write of one line, fsynced. CONSTRAINT: caller holds the lock."""
@@ -326,10 +357,13 @@ def command_send(home: Home, args: argparse.Namespace) -> int:
         if args.reply_to is not None and args.reply_to not in known:
             fail(EXIT_REFUSED, f"--reply-to {args.reply_to}: no such message")
         if target_project is not None:
-            recipients = [name for name in project_members(messages, target_project) if name != sender]
+            members, stale = project_members(home, messages, target_project)
+            recipients = [name for name in members if name != sender]
+            stale = [name for name in stale if name != sender]
             if not recipients:
-                fail(EXIT_REFUSED, f"no agent other than you has said hello for project {target_project}; "
-                                   "see `bus agents`")
+                gone = f" (not seen for 24 hours and not listening: {', '.join(stale)})" if stale else ""
+                fail(EXIT_REFUSED, f"no agent other than you is present for project {target_project}{gone}; "
+                                   "see `bus agents`, or address one by name")
         message_id = new_id(known)
         message: Message = {"id": message_id, "at": stamp(now_utc()), "from": sender, "to": recipients,
                             "kind": args.kind, "subject": args.subject}
@@ -343,9 +377,13 @@ def command_send(home: Home, args: argparse.Namespace) -> int:
             message["refs"] = args.ref
         if args.reply_to is not None:
             message["replyTo"] = args.reply_to
+        if args.no_wake:
+            message["noWake"] = True
         home.append(message)
     print(message_id)
     if not args.quiet:
+        if target_project is not None and stale:
+            print(f"bus: note: left out, not seen for 24 hours and not listening: {', '.join(stale)}", file=sys.stderr)
         for note in send_warnings(home, message):
             print(f"bus: note: {note}", file=sys.stderr)
     return 0
@@ -390,17 +428,26 @@ def hello_projects(record: Message) -> list[str]:
     return record.get("projects") or ([record["project"]] if record.get("project") else [])
 
 
-def project_members(messages: list[Message], slug: str) -> list[str]:
-    """Agents whose latest presence record is a hello naming this project."""
-    return [name for name, record in latest_presence(messages).items()
-            if record["kind"] == "hello" and slug in hello_projects(record)]
+def project_members(home: Home, messages: list[Message], slug: str) -> tuple[list[str], list[str]]:
+    """Agents whose latest presence record is a hello naming this project: (reachable, stale). Reachable means
+    listening now or seen within PRESENT_S. An agent whose session ended without a bye stays reachable for that
+    long, because apps end idle sessions and resume them later. CONSTRAINT: caller holds the lock."""
+    names = [name for name, record in latest_presence(messages).items()
+             if record["kind"] == "hello" and slug in hello_projects(record)]
+    if not names:
+        return [], []
+    agents = derive_agents(home, messages)
+    cutoff = stamp(now_utc() - timedelta(seconds=PRESENT_S))
+    reachable = [name for name in names if agents[name]["waiting"] or (agents[name]["lastSeen"] or "") >= cutoff]
+    return reachable, [name for name in names if name not in reachable]
 
 
 def command_presence(home: Home, args: argparse.Namespace) -> int:
     agent = check_name(args.agent)
     hello = args.command == "hello"
     with home.locked():
-        known = {m["id"] for m in home.read_log()}
+        messages = home.read_log()
+        known = {m["id"] for m in messages}
         message: Message = {"id": new_id(known), "at": stamp(now_utc()), "from": agent, "to": [],
                             "kind": args.command, "subject": f"{agent} {args.command}"}
         if hello:
@@ -413,7 +460,7 @@ def command_presence(home: Home, args: argparse.Namespace) -> int:
             if len(slugs) > 1:
                 message["projects"] = slugs
             message["doing"] = args.doing
-            message.update(label_fields(args))
+            message.update({**own_session(agent, messages), **label_fields(args)})
         home.append(message)
     print(message["id"])
     return 0
@@ -429,6 +476,8 @@ def label_fields(args: argparse.Namespace) -> dict[str, str]:
         if not value.strip() or "\n" in value or "\r" in value or len(value) > TITLE_MAX:
             raise ValueError(f"--{key} must be one non-empty line of at most {TITLE_MAX} characters")
         fields[key] = value.strip()
+    if fields.get("where", WHERE[0]) not in WHERE:
+        raise ValueError(f"--where must be one of {', '.join(WHERE)}")
     started_by = getattr(args, "started_by", None)
     if started_by is not None:
         fields["startedBy"] = check_name(started_by.strip())
@@ -441,7 +490,7 @@ def command_label(home: Home, args: argparse.Namespace) -> int:
     by = check_name(args.by)
     fields = label_fields(args)
     if not fields:
-        raise ValueError("give at least one of --title, --session, --app, --started-by")
+        raise ValueError("give at least one of --title, --session, --app, --where, --started-by")
     with home.locked():
         known = {m["id"] for m in home.read_log()}
         message: Message = {"id": new_id(known), "at": stamp(now_utc()), "from": by, "to": [], "kind": LABEL,
@@ -472,7 +521,7 @@ def send_warnings(home: Home, message: Message) -> list[str]:
     """Plain-language notes for the sender about recipients who will not see this message soon."""
     notes: list[str] = []
     named = [name for name in message["to"] if name != ALL]
-    if not named:
+    if not named or message.get("noWake"):
         return notes
     with home.locked():
         messages = home.read_log()
@@ -527,11 +576,13 @@ def command_wait(home: Home, args: argparse.Namespace) -> int:
                 with home.locked():
                     messages = home.read_log()
                     unread = unread_for(messages, home.cursor(agent), agent)
+                    if all(m.get("noWake") for m in unread):
+                        unread = []  # sent with --no-wake: backlog until something else wakes this agent
                     if wake_terms is not None:
                         # Non-matching messages stay unread (backlog for `inbox --unread --mark-read`)
                         # and do not wake this waiter.
                         mine = {m["id"] for m in messages if m["from"] == agent}
-                        unread = [m for m in unread if wakes(m, agent, wake_terms, mine)]
+                        unread = [m for m in unread if not m.get("noWake") and wakes(m, agent, wake_terms, mine)]
                     if unread:
                         deliver(unread)
                         home.mark_read(agent, [m["id"] for m in unread])
@@ -587,7 +638,328 @@ def command_thread(home: Home, args: argparse.Namespace) -> int:
     return 0
 
 
-def derive_agents(home: Home, messages: list[Message]) -> dict[str, dict[str, Any]]:
+# ---------------------------------------------------------------- sessions: records written by app hooks
+
+SESSION_ENV = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID", "gemini": "GEMINI_SESSION_ID",
+               "antigravity": "ANTIGRAVITY_CONVERSATION_ID"}  # what each app sets in its agents' shells
+SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
+SHELLS = ("sh", "bash", "zsh", "dash", "fish", "env")
+AGENT_PROCESSES = ("claude", "codex", "gemini", "agy", "language_server")  # an agent app running above another
+PROJECT_ROOTS = tuple(Path.home() / name for name in ("Projects", "projects", "code", "src"))  # AGENT_BUS_PROJECT_ROOTS replaces them
+PRIVATE_PROJECT = "private"  # recorded instead of a sensitive project's name
+PRIVATE_DEFAULT = ("relationship*", "*health*", "*medical*", "*legal*")  # private-projects.txt adds more
+
+
+def harness_of(agent: str) -> str:
+    return agent.split("/", 1)[0].removesuffix("-code")
+
+
+def claude_app() -> str:
+    entry = os.environ.get("CLAUDE_CODE_ENTRYPOINT") or "cli"
+    return entry if entry.startswith("claude-") else f"claude-{entry}"
+
+
+def own_session(agent: str, messages: list[Message]) -> dict[str, str]:
+    """What the app's environment says about the session running this command. `run` is the id the app's hooks
+    report, so a hello claims the automatic record of its session. Only the variable of the agent's own app is
+    read: one app started from another's shell inherits the other's variables."""
+    harness = harness_of(agent)
+    run = os.environ.get(SESSION_ENV.get(harness, ""), "")
+    if not SESSION_ID_PATTERN.fullmatch(run):
+        return {}
+    fields = {"run": run, "where": "this-machine", "app": claude_app() if harness == "claude" else harness, "session": run}
+    for record in reversed(messages):  # the hook saw which app this really is; a nested one inherits variables
+        if record["kind"] == SESSION and record["session"] == run and record["event"] == "start":
+            return {**fields, "app": record["app"], "session": record.get("host", run)}
+    if fields["app"] == "claude-desktop" and os.environ.get("CLAUDE_CODE_HOST_SESSION_ID"):
+        fields["session"] = os.environ["CLAUDE_CODE_HOST_SESSION_ID"]  # the id the app's sidebar records use
+    return fields
+
+
+def project_slug(home: Home, folder: str | None) -> str:
+    """The project a working folder belongs to, as a slug: never a path. 'other' outside the project folders."""
+    if not folder:
+        return "other"
+    roots = os.environ.get("AGENT_BUS_PROJECT_ROOTS")
+    bases = [Path(part) for part in roots.split(":")] if roots else list(PROJECT_ROOTS)
+    path = Path(os.path.realpath(folder))
+    name = None
+    for base in bases:
+        with contextlib.suppress(ValueError, IndexError):
+            name = path.relative_to(os.path.realpath(base)).parts[0]
+            break
+    if name is None:
+        with contextlib.suppress(ValueError, IndexError):  # ~/.codex/worktrees/<id>/<repository>
+            name = path.relative_to(Path.home() / ".codex/worktrees").parts[1]
+    if name is None:
+        return "home" if path == Path.home() else "other"
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-").removesuffix("-worktrees") or "other"
+    patterns = list(PRIVATE_DEFAULT)
+    with contextlib.suppress(FileNotFoundError):
+        patterns += [line.strip() for line in (home.root / "private-projects.txt").read_text().splitlines()
+                     if line.strip() and not line.startswith("#")]
+    return PRIVATE_PROJECT if any(fnmatch(slug, pattern) for pattern in patterns) else slug
+
+
+def app_process() -> tuple[int | None, bool]:
+    """(the process that ran this hook, whether another agent started it). The first is the nearest ancestor that
+    is not a shell, or None when the session outlives its process: the Antigravity desktop app reopens its
+    conversations after a restart without a new SessionStart. Environment variables cannot tell the second: a nested app inherits the outer one's."""
+    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=2).stdout
+    parents: dict[int, tuple[int, str]] = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            parents[int(parts[0])] = (int(parts[1]), os.path.basename(parts[2].strip()).lstrip("-"))
+    override = os.environ.get("AGENT_BUS_AGENT_PROCESSES")  # the tests use it: agents run them too
+    agent_names = override.split(",") if override else AGENT_PROCESSES
+    app, pid = None, os.getppid()
+    while pid > 1 and pid in parents:
+        above, name = parents[pid]
+        if app is None:
+            app = pid if name not in SHELLS else None
+        elif name in agent_names:
+            return app, True
+        pid = above
+    if app is not None and parents[app][1] == "language_server":
+        return None, False
+    return app, False
+
+
+def codex_worker(transcript: Any) -> bool:
+    """True for `codex exec` runs and subagent threads, from the first line of the app's own session file."""
+    try:
+        with open(transcript, encoding="utf-8") as lines:
+            source = json.loads(lines.readline())["payload"].get("source")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return source == "exec" or isinstance(source, dict)
+
+
+def session_record(home: Home, harness: str, event: str, given: dict[str, Any], at: datetime) -> Message | None:
+    """The log record for one hook call, or None when there is nothing to record. Holds no prompt, path or
+    transcript: only ids, the app, a project slug and how the session started or ended."""
+    if given.get("source") == "compact" or given.get("agent_id"):
+        return None  # the same session going on, or a subagent inside it
+    session = given.get("conversationId") if harness == "antigravity" else given.get("session_id")
+    if not isinstance(session, str) or not SESSION_ID_PATTERN.fullmatch(session):
+        raise ValueError("the hook input has no usable session id")
+    record: Message = {"id": "s-" + secrets.token_hex(6), "at": stamp(at), "from": f"{harness}/session", "to": [],
+                       "kind": SESSION, "subject": f"{harness} session {event}", "event": event, "session": session,
+                       "harness": harness}
+    why = given.get("source" if event == "start" else "reason")
+    if isinstance(why, str) and re.fullmatch(r"[a-z_]{1,40}", why):
+        record["why"] = why
+    if event == "end":
+        return record
+    folder = given.get("cwd")
+    if harness == "antigravity":  # its cwd is the folder of hooks.json, not the project's
+        folder = next(iter(given.get("workspacePaths") or []), None)
+    pid, nested = app_process()
+    app = ("claude-cli" if nested else claude_app()) if harness == "claude" else harness
+    record.update(app=app, where="this-machine", project=project_slug(home, folder))
+    if app == "claude-desktop" and os.environ.get("CLAUDE_CODE_HOST_SESSION_ID"):
+        record["host"] = os.environ["CLAUDE_CODE_HOST_SESSION_ID"]
+    root = given.get("rootConversationId")
+    if (nested or app.startswith("claude-sdk") or (harness == "codex" and codex_worker(given.get("transcript_path")))
+            or (harness == "antigravity" and root and root != session)):
+        record["worker"] = True
+    if pid:
+        record["pid"] = pid
+    return record
+
+
+def hook_error_path(home_root: Path) -> Path:
+    return home_root / "log" / "hook-errors.log"
+
+
+def command_session(args: argparse.Namespace) -> int:
+    """Run by an app's SessionStart or SessionEnd hook, with the hook's JSON on stdin. Always exits 0, prints
+    nothing a model would read, and stops itself at HOOK_DEADLINE_S, so it can never hold up or break a session.
+    A failure is one line in log/hook-errors.log, which `status` and `activity` report."""
+    at = now_utc()
+
+    def expired(*_: object) -> NoReturn:
+        raise TimeoutError(f"the hook took longer than {HOOK_DEADLINE_S:g}s")
+
+    root = Path(os.environ.get("AGENT_BUS_HOME") or Path.home() / ".agents" / "bus")
+    signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, HOOK_DEADLINE_S)
+    try:
+        home = Home()
+        given = json.loads(sys.stdin.read())
+        if not isinstance(given, dict):
+            raise ValueError("the hook input is not a JSON object")
+        record = session_record(home, args.harness, args.event, given, at)
+        if record:
+            with home.locked(HOOK_LOCK_S):
+                home.check_tail()
+                home.append(record)
+    except (Exception, SystemExit) as error:
+        with contextlib.suppress(Exception):
+            path = hook_error_path(root)
+            descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            reason = str(error).replace("\n", " ")[:200] if not isinstance(error, json.JSONDecodeError) else "bad JSON"
+            os.write(descriptor, f"{stamp(at)} {args.harness} {args.event} {type(error).__name__}: {reason}\n".encode())
+            os.close(descriptor)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    if args.harness in ("gemini", "antigravity"):
+        print("{}")  # these two parse a hook's stdout as JSON
+    return 0
+
+
+def hook_errors(home: Home, since: datetime) -> list[str]:
+    try:
+        lines = hook_error_path(home.root).read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    return [line for line in lines if line[:24] >= stamp(since)]
+
+
+def process_starts(pids: Iterable[int]) -> dict[int, datetime]:
+    """When each still-running process started. A pid reused by a later process shows a later start."""
+    wanted = sorted(set(pids))
+    if not wanted:
+        return {}
+    out = subprocess.run(["/bin/ps", "-o", "pid=,lstart=", "-p", ",".join(map(str, wanted))], capture_output=True,
+                         text=True, env={"TZ": "UTC", "LC_ALL": "C"}).stdout
+    starts: dict[int, datetime] = {}
+    for line in out.splitlines():
+        pid, _, when = line.strip().partition(" ")
+        with contextlib.suppress(ValueError):
+            starts[int(pid)] = datetime.strptime(when.strip(), "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+    return starts
+
+
+def antigravity_activity(sessions: Iterable[str]) -> dict[str, tuple[str, bool]]:
+    """conversation id -> (last change, started by another conversation), from the apps' own databases."""
+    wanted = sorted(set(sessions))
+    found: dict[str, tuple[str, bool]] = {}
+    override = os.environ.get("AGENT_BUS_ANTIGRAVITY_DB")
+    for db in [Path(override)] if override else [ANTIGRAVITY_DB, ANTIGRAVITY_CLI_DB]:
+        if not wanted or not db.exists():
+            continue
+        with contextlib.suppress(sqlite3.Error, ValueError, TypeError):
+            connection = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
+            try:
+                rows = connection.execute("select conversation_id, last_modified_time, parent_conversation_id from "
+                                          f"conversation_summaries where conversation_id in ({','.join('?' * len(wanted))})",
+                                          wanted).fetchall()
+            finally:
+                connection.close()
+            for session, changed, parent in rows:
+                found[session] = (stamp(parse_since(str(changed), now_utc()).astimezone(timezone.utc)), bool(parent))
+    return found
+
+
+def file_activity(harness: str, session: str, started: str | None) -> str | None:
+    """When the app last wrote this session's own file. Only the time is read, never the content."""
+    paths: list[Path] = []
+    if harness == "claude":
+        folder = Path(os.environ.get("AGENT_BUS_CLAUDE_PROJECTS") or Path.home() / ".claude/projects")
+        with contextlib.suppress(OSError):
+            paths = [sub / f"{session}.jsonl" for sub in folder.iterdir()]
+    elif harness == "codex" and started:
+        folder = Path(os.environ.get("AGENT_BUS_CODEX_SESSIONS") or Path.home() / ".codex/sessions")
+        day = datetime.fromisoformat(started).astimezone()
+        for near in (day, day - timedelta(days=1)):
+            paths += (folder / near.strftime("%Y/%m/%d")).glob(f"*{session}.jsonl")
+    times = []
+    for path in paths:
+        with contextlib.suppress(OSError):
+            times.append(path.stat().st_mtime)
+    return stamp(datetime.fromtimestamp(max(times), timezone.utc)) if times else None
+
+
+def newest(*times: str | None) -> str | None:
+    return max((t for t in times if t), default=None)
+
+
+def derive_sessions(messages: list[Message]) -> dict[str, dict[str, Any]]:
+    """One entry per session that a hook recorded, with how it stands now."""
+    sessions: dict[str, dict[str, Any]] = {}
+    # ordered by when the hook ran: a background start hook can reach the log after a very short session's end
+    for record in sorted((m for m in messages if m["kind"] == SESSION), key=lambda m: m["at"]):
+        info = sessions.setdefault(record["session"], {
+            "session": record["session"], "harness": record["harness"], "app": None, "where": None, "project": None,
+            "host": None, "worker": False, "pid": None, "started": None, "startedAgain": None, "ended": None,
+            "endedBy": None, "lastActive": None, "agents": []})
+        info["lastActive"] = record["at"]
+        if record["event"] == "end":
+            info.update(ended=record["at"], endedBy="session end" + (f" ({record['why']})" if record.get("why") else ""))
+            continue
+        info.update({key: record[key] for key in ("app", "where", "project", "host", "pid") if key in record})
+        info.update(worker=bool(record.get("worker")), ended=None, endedBy=None)
+        if info["started"]:
+            info["startedAgain"] = record["at"]  # resumed
+        else:
+            info["started"] = record["at"]
+    going = [s for s in sessions.values() if not s["ended"]]
+    starts = process_starts(s["pid"] for s in going if s["pid"])
+    changed = antigravity_activity(s["session"] for s in going if s["harness"] == "antigravity")
+    now = now_utc()
+    for info in sessions.values():
+        if info["ended"]:
+            info["status"] = "left"
+            continue
+        latest = info["startedAgain"] or info["started"]
+        if info["harness"] == "antigravity":
+            at, child = changed.get(info["session"], (None, False))
+            info["worker"] = info["worker"] or child
+        else:
+            at = file_activity(info["harness"], info["session"], info["started"])
+        info["lastActive"] = newest(info["lastActive"], at)
+        if info["pid"]:
+            began = starts.get(info["pid"])
+            if began is None or began > datetime.fromisoformat(latest) + timedelta(seconds=2):
+                info.update(status="quiet", endedBy="process gone, no end recorded")
+                continue
+        info["status"] = "active" if info["lastActive"] >= stamp(now - timedelta(seconds=ACTIVE_S)) else "quiet"
+    return sessions
+
+
+def session_ids(record: dict[str, Any]) -> list[str]:
+    """The ids by which a hello, a label or an agent entry can name its session, the hook's own id first."""
+    return [record[key] for key in ("run", "session") if record.get(key)]
+
+
+def claimed_session(record: dict[str, Any], sessions: dict[str, dict[str, Any]],
+                    hosts: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    for session in session_ids(record):
+        if session in sessions or session in hosts:
+            return sessions.get(session) or hosts[session]
+    return None
+
+
+def by_host(sessions: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {s["host"]: s for s in sessions.values() if s["host"]}
+
+
+def set_status(info: dict[str, Any], hello: bool | None, session: dict[str, Any] | None, now: datetime) -> None:
+    """Fill status, present and leftBy from evidence and its age, and retire an old `working`."""
+    seen = info["lastSeen"] or ""
+    gone = bool(session and session["status"] == "quiet" and session["endedBy"])
+    if hello is False:
+        info.update(status="left", leftBy="bye")
+    elif info["waiting"]:
+        info["status"] = "listening"
+    elif session and session["ended"] and session["ended"] >= seen:
+        info.update(status="left", leftBy="session end")
+    elif not seen:
+        info["status"] = "unknown"  # only ever addressed
+    else:
+        info["status"] = "active" if not gone and seen >= stamp(now - timedelta(seconds=ACTIVE_S)) else "quiet"
+    if hello is not None:
+        recent = seen >= stamp(now - timedelta(seconds=PRESENT_S)) and not gone
+        info["present"] = info["status"] == "listening" or (info["status"] in ("active", "quiet") and recent)
+    if info["state"] == "working" and (info["status"] in ("quiet", "left")
+                                       or info["stateAt"] < stamp(now - timedelta(seconds=PRESENT_S))):
+        info.update(state=None, lastState="working")  # said long ago, or by an agent that has gone quiet
+
+
+def derive_agents(home: Home, messages: list[Message],
+                  sessions: dict[str, dict[str, Any]] | None = None) -> dict[str, dict[str, Any]]:
     """Everything known about each agent, from the log, the cursors and the live waiters.
     CONSTRAINT: caller holds the lock."""
     agents: dict[str, dict[str, Any]] = {}
@@ -596,10 +968,14 @@ def derive_agents(home: Home, messages: list[Message]) -> dict[str, dict[str, An
         return agents.setdefault(name, {"agent": name, "project": None, "projects": [], "doing": None, "present": None,
                                         "title": None, "session": None, "app": None, "labelBy": None,
                                         "startedBy": None, "state": None, "stateNote": None, "stateAt": None,
+                                        "lastState": None, "where": None, "run": None,
+                                        "status": None, "leftBy": None,
                                         "lastHello": None, "lastSent": None, "lastWait": None, "lastRead": None,
                                         "waiting": False, "unread": 0})
 
     for message in messages:
+        if message["kind"] == SESSION:
+            continue
         if message["kind"] == STATE:
             entry(message["from"]).update(state=message.get("state"), stateNote=message.get("note"),
                                           stateAt=message["at"])
@@ -608,7 +984,7 @@ def derive_agents(home: Home, messages: list[Message]) -> dict[str, dict[str, An
             target = message.get("agent", message["from"]) if message["kind"] == LABEL else message["from"]
             info = entry(target)
             if message["kind"] == "hello" or message["kind"] == LABEL:
-                given = {key: message[key] for key in (*LABEL_FIELDS, "startedBy") if message.get(key)}
+                given = {key: message[key] for key in (*LABEL_FIELDS, "run", "startedBy") if message.get(key)}
                 if given:  # the newest record carrying a field wins, field by field
                     info.update(given)
                     info["labelBy"] = message["from"]
@@ -617,8 +993,8 @@ def derive_agents(home: Home, messages: list[Message]) -> dict[str, dict[str, An
         for name in message["to"]:
             if name != ALL:
                 entry(name)
-    for name, record in latest_presence(messages).items():
-        agents[name]["present"] = record["kind"] == "hello"
+    presence = latest_presence(messages)
+    for name in presence:
         hellos = [m for m in messages if m["from"] == name and m["kind"] == "hello"]
         if hellos:
             agents[name].update(project=hellos[-1]["project"], projects=hello_projects(hellos[-1]),
@@ -628,15 +1004,25 @@ def derive_agents(home: Home, messages: list[Message]) -> dict[str, dict[str, An
         entry(cursor["agent"]).update(lastRead=cursor["lastReadAt"], lastWait=cursor.get("lastWaitAt"))
     for waiter in home.live_waiters():
         entry(waiter["agent"])["waiting"] = True
+    sessions = derive_sessions(messages) if sessions is None else sessions
+    hosts = by_host(sessions)
+    changed = antigravity_activity(i["session"] for i in agents.values() if i["app"] == "antigravity" and i["session"])
+    now = now_utc()
     for name, info in agents.items():
         info["unread"] = len(unread_for(messages, home.cursor(name), name))
-        info["lastSeen"] = max((info[k] for k in ("lastHello", "lastSent", "lastWait", "lastRead") if info[k]),
-                               default=None)
+        session = claimed_session(info, sessions, hosts)
+        info["lastSeen"] = newest(*(info[k] for k in ("lastHello", "lastSent", "lastWait", "lastRead", "stateAt")),
+                                  session["lastActive"] if session else None,
+                                  changed.get(info["session"] or "", (None, False))[0])
+        if session:
+            info["where"] = info["where"] or session["where"]
+        set_status(info, presence[name]["kind"] == "hello" if name in presence else None, session, now)
     return agents
 
 
 CLAUDE_SESSIONS_DIR = Path.home() / "Library/Application Support/Claude/claude-code-sessions"
 ANTIGRAVITY_DB = Path.home() / ".gemini/antigravity/conversation_summaries.db"
+ANTIGRAVITY_CLI_DB = Path.home() / ".gemini/antigravity-cli/conversation_summaries.db"
 
 
 def live_title(app: str | None, session: str | None) -> str | None:
@@ -669,7 +1055,9 @@ def live_title(app: str | None, session: str | None) -> str | None:
 def command_agents(home: Home, args: argparse.Namespace) -> int:
     cutoff = stamp(now_utc() - timedelta(seconds=parse_duration(args.active)))
     with home.locked():
-        agents = derive_agents(home, home.read_log())
+        messages = home.read_log()
+        sessions = derive_sessions(messages)
+        agents = derive_agents(home, messages, sessions)
     for name in sorted(agents):
         info = agents[name]
         if args.project and args.project not in info["projects"]:
@@ -685,6 +1073,135 @@ def command_agents(home: Home, args: argparse.Namespace) -> int:
         elif info.get("title"):
             info["titleSource"] = "recorded"  # from the newest hello or label; the app could not be read
         say(info)
+    if args.state:
+        return 0
+    claimed = claims(messages, sessions)
+    for info in sorted(sessions.values(), key=lambda s: s["started"] or ""):  # sessions no agent has named itself in
+        if info["session"] in claimed or (info["worker"] and not args.workers):
+            continue
+        if args.project and args.project != info["project"]:
+            continue
+        if not args.all and info["lastActive"] < cutoff:
+            continue
+        title = None if info["project"] == PRIVATE_PROJECT else live_title(info["app"], info["host"] or info["session"])
+        say({"agent": None, "harness": info["harness"], "app": info["app"], "where": info["where"],
+             "session": info["session"], "project": info["project"], "title": title, "status": info["status"],
+             "present": info["status"] != "left" and not info["endedBy"]
+             and info["lastActive"] >= stamp(now_utc() - timedelta(seconds=PRESENT_S)),
+             "worker": info["worker"], "started": info["started"], "ended": info["ended"], "endedBy": info["endedBy"],
+             "lastSeen": info["lastActive"], "waiting": False, "unread": 0})
+    return 0
+
+
+def claims(messages: list[Message], sessions: dict[str, dict[str, Any]]) -> set[str]:
+    """Sessions in which some agent has said hello (or been labelled)."""
+    hosts = by_host(sessions)
+    found = (claimed_session(m, sessions, hosts) for m in messages if m["kind"] in ("hello", LABEL))
+    return {session["session"] for session in found if session}
+
+
+def derive_activity(messages: list[Message], sessions: dict[str, dict[str, Any]],
+                    agents: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row per stretch of work: a recorded session, or an agent's time from hello to bye when no hook
+    recorded its session (a claude.ai chat, or anything before the hooks existed)."""
+    hosts = by_host(sessions)
+    rows: list[dict[str, Any]] = []
+
+    def row(**given: Any) -> dict[str, Any]:
+        rows.append({"agents": [], "harness": None, "app": None, "where": None, "project": None, "projects": [],
+                     "doing": None, "started": None, "startedAgain": None, "ended": None, "endedBy": None,
+                     "status": None, "lastSeen": None, "state": None, "note": None, "messages": 0, "worker": False,
+                     "session": None, "automatic": False, **given})
+        return rows[-1]
+
+    recorded = {sid: row(session=sid, automatic=True, lastSeen=s["lastActive"], projects=[s["project"]] if s["project"] else [],
+                         **{k: s[k] for k in ("harness", "app", "where", "project", "started", "startedAgain", "ended",
+                                              "endedBy", "status", "worker")}) for sid, s in sessions.items()}
+    current: dict[str, dict[str, Any]] = {}  # agent -> the row its records belong to now
+    for message in messages:
+        name, kind, at = message["from"], message["kind"], message["at"]
+        if kind in (SESSION, LABEL):
+            continue
+        now_in = current.get(name)
+        if kind == "hello":
+            session = claimed_session(message, sessions, hosts)
+            if session:
+                now_in = recorded[session["session"]]
+            elif (now_in is None or now_in["automatic"]
+                  or at > stamp(datetime.fromisoformat(now_in["lastSeen"]) + timedelta(seconds=PRESENT_S))):
+                if now_in and not now_in["automatic"]:
+                    now_in.update(status="quiet", endedBy="went quiet")
+                now_in = row(harness=harness_of(name), started=at)
+            current[name] = now_in
+            if name not in now_in["agents"]:
+                now_in["agents"].append(name)
+            now_in.update(doing=message["doing"], project=message["project"], projects=hello_projects(message))
+            now_in.update({key: message[key] for key in ("app", "where") if message.get(key)})
+        if now_in is None:
+            continue
+        now_in["lastSeen"] = newest(now_in["lastSeen"], at)
+        if kind == STATE:
+            now_in.update(state=message["state"], note=message.get("note"))
+        elif kind == "bye":
+            if not now_in["automatic"]:
+                now_in.update(ended=at, endedBy="bye", status="left")
+            del current[name]
+        elif kind != "hello":
+            now_in["messages"] += 1
+    for name, now_in in current.items():
+        info = agents[name]
+        if now_in["automatic"]:
+            if info["waiting"]:
+                now_in["status"] = "listening"
+            continue
+        now_in.update(status=info["status"], lastSeen=newest(now_in["lastSeen"], info["lastSeen"]),
+                      app=info["app"], where=info["where"])
+        if info["status"] == "quiet":
+            now_in["endedBy"] = "went quiet"
+    for item in rows:
+        if item["state"] == "working" and item["status"] in ("quiet", "left"):
+            item["state"] = None
+    return rows
+
+
+def command_activity(home: Home, args: argparse.Namespace) -> int:
+    """What ran, where, on which project, from when to when, and how it finished."""
+    now = now_utc()
+    since = parse_since(args.since, now)
+    with home.locked():
+        messages = home.read_log()
+        sessions = derive_sessions(messages)
+        agents = derive_agents(home, messages, sessions)
+    rows = [r for r in derive_activity(messages, sessions, agents)
+            if (newest(r["lastSeen"], r["ended"]) or "") >= stamp(since) or r["status"] == "listening"]
+    if args.project:
+        rows = [r for r in rows if args.project in r["projects"] or args.project == r["project"]]
+    workers = [r for r in rows if r["worker"] and not r["agents"]]  # one that said hello is shown by name
+    if not args.workers:
+        rows = [r for r in rows if r not in workers]
+    rows.sort(key=lambda r: r["started"] or r["lastSeen"] or "")
+    problems = hook_errors(home, since)
+    if args.json:
+        for item in rows:
+            say(item)
+    else:
+        def local(at: str | None) -> str:
+            return datetime.fromisoformat(at).astimezone().strftime("%b %d %H:%M") if at else "?"
+
+        for r in rows:
+            finish = local(r["ended"]) if r["ended"] else f"last seen {local(r['lastSeen'])}"
+            print(f"{local(r['started'])} to {finish}  [{r['status']}]  {r['project'] or 'other'}  "
+                  f"{', '.join(r['agents']) or 'unnamed session'}  ({r['app'] or r['harness']}, {r['where'] or 'place not given'})")
+            for label, text in (("doing", r["doing"]), ("finished" if r["ended"] else "state",
+                                " - ".join(filter(None, (r["endedBy"], r["state"], r["note"]))))):
+                if text:
+                    print(f"    {label}: {text}")
+        print(f"{len(rows)} since {local(stamp(since))}")
+    out = sys.stderr if args.json else sys.stdout
+    if workers and not args.workers:
+        print(f"bus: note: {len(workers)} background worker session(s) not shown; add --workers", file=out)
+    if problems:
+        print(f"bus: note: {len(problems)} session hook failure(s); see {hook_error_path(home.root)}", file=out)
     return 0
 
 
@@ -703,6 +1220,9 @@ def command_status(home: Home, args: argparse.Namespace) -> int:
             print(f"  {waiter['agent']}  pid {waiter['pid']}  since {waiter['since']}")
     else:
         print("waiting now: none")
+    problems = hook_errors(home, now_utc() - timedelta(days=7))
+    if problems:
+        print(f"session hook failures in 7 days: {len(problems)}; latest: {problems[-1]}")
     return 0
 
 
@@ -732,6 +1252,8 @@ def build_parser() -> Parser:
     send.add_argument("--reply-to", help="id of the message this answers; it must exist")
     send.add_argument("--quiet", action="store_true",
                       help="do not print notes about recipients who are not listening or will not be woken")
+    send.add_argument("--no-wake", action="store_true",
+                      help="wake nobody: the message waits in each recipient's backlog (for announcements)")
     send.set_defaults(handler=command_send)
 
     wait = commands.add_parser("wait", help="block until a message arrives; print every unread one, then mark them read")
@@ -760,7 +1282,19 @@ def build_parser() -> Parser:
     agents.add_argument("--active", default=ACTIVE_DEFAULT, help=f"hide agents not seen within this long (default {ACTIVE_DEFAULT})")
     agents.add_argument("--all", action="store_true", help="show every agent ever seen")
     agents.add_argument("--state", choices=STATES, help="only agents whose latest state is this (e.g. needs-user)")
+    agents.add_argument("--workers", action="store_true", help="also show background worker sessions (headless runs, subagents)")
     agents.set_defaults(handler=command_agents)
+
+    activity = commands.add_parser("activity", help="what ran over time: where, on which project, from when to when, how it finished")
+    activity.add_argument("--since", default="24h", help="12h, 7d, or an ISO 8601 time (default 24h)")
+    activity.add_argument("--project", help="only this project")
+    activity.add_argument("--json", action="store_true", help="one JSON object per line")
+    activity.add_argument("--workers", action="store_true", help="also show background worker sessions (headless runs, subagents)")
+    activity.set_defaults(handler=command_activity)
+
+    session = commands.add_parser("session", help="for app hooks only: record a session's start or end from the hook's JSON on stdin")
+    session.add_argument("--harness", required=True, choices=HARNESSES)
+    session.add_argument("--event", required=True, choices=("start", "end"))
 
     hello = commands.add_parser("hello", help="announce yourself: your project and what you are doing; prints the id")
     hello.add_argument("--as", dest="agent", required=True)
@@ -769,7 +1303,8 @@ def build_parser() -> Parser:
     hello.set_defaults(handler=command_presence)
     for key, text in (("title", "the display title a person sees for this session or thread (the app's sidebar name)"),
                       ("session", "the app's own session or conversation id"),
-                      ("app", "which app runs this agent, e.g. claude-desktop, claude-cli, antigravity, codex")):
+                      ("app", "which app runs this agent, e.g. claude-desktop, claude-cli, antigravity, codex"),
+                      ("where", f"where it runs: {', '.join(WHERE)} (filled in by itself for apps on this machine)")):
         hello.add_argument(f"--{key}", help=text)
     hello.add_argument("--started-by", help="the agent that started this session (harness/role), if any")
 
@@ -796,6 +1331,8 @@ def build_parser() -> Parser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    if args.command == "session":
+        return command_session(args)
     try:
         return int(args.handler(Home(), args))
     except ValueError as error:

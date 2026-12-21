@@ -24,7 +24,9 @@ class BusTest(unittest.TestCase):
         self._dir = tempfile.TemporaryDirectory()
         self.addCleanup(self._dir.cleanup)
         self.home = Path(self._dir.name)
-        self.env = {**os.environ, "AGENT_BUS_HOME": str(self.home)}
+        # An agent's shell names its own session, which hello picks up; keep that out of the tests.
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "GEMINI", "ANTIGRAVITY", "AGENT_BUS"))}
+        self.env = {**clean, "AGENT_BUS_HOME": str(self.home)}
 
     def popen(self, *args: str, **kw: object) -> subprocess.Popen[str]:
         return subprocess.Popen([sys.executable, str(BUS), *args], env=self.env, text=True,

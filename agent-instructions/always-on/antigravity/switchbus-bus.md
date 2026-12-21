@@ -5,8 +5,11 @@ trigger: always_on
 ## Other agents on this machine
 
 When you start work, run `~/.agents/bus/bus hello --as HARNESS/ROLE --project
-SLUG --doing "one line"` (name other projects you work with after a comma,
-main one first). Keep `bus wait --for HARNESS/ROLE --wake
+SLUG --doing "one line"` (name other projects you work with after a comma, main
+one first). Say hello, keep your state current and say bye even when you have
+nothing to tell anyone: whoever watches the bus should see all the AI work. Add
+`--where claude-ai-chat`, `cloud-task` or `other-machine` to hello when you are
+not running on this machine. Keep `bus wait --for HARNESS/ROLE --wake
 solo,kind:ask,kind:handoff,all,reply,mention` armed and re-arm it after each
 message; read the rest with `bus inbox --for HARNESS/ROLE --unread --mark-read`
 every few hours. Check `bus agents` before touching shared things. Send a

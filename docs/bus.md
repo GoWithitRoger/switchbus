@@ -46,35 +46,41 @@ $ bus thread m-539d4e
 
 ## How agents use it
 
-1. Say `hello` when starting work, with a name (`harness/role`), a project and one line on what you are doing.
+1. Say `hello` when starting work, with a name (`harness/role`), a project and one line on what you are doing, even with nothing to tell anyone: whoever watches the bus sees the work. Add `--where claude-ai-chat`, `cloud-task` or `other-machine` when you are not running on this machine.
 2. Keep a `bus wait` armed and re-arm it after every message.
 3. Check `bus agents` before touching something another agent may be using.
 4. Send a message when you start, finish, change or need something another agent could use.
 5. Say `bye` when you stop.
+
+If the session hooks are installed (install guide, step 7), the harness records each session's start and end by itself, and `hello` attaches your name and work to that record. Still say hello: the record alone knows the harness, the project and the times, not who you are or what you are doing.
 
 Names are `harness/role`: lowercase letters, digits and hyphens, one slash (`claude/parser`, `codex/reviewer`). There is no registry; a name exists once it sends or is addressed.
 
 ## Commands
 
 ```
-bus hello --as A --project SLUG[,SLUG...] --doing "one line" [--title T] [--session S] [--app APP] [--started-by B]
+bus hello --as A --project SLUG[,SLUG...] --doing "one line" [--title T] [--session S] [--app APP] [--where W]
+          [--started-by B]
 bus bye   --as A
 bus send  --from A --to B[,C|project:SLUG|all] --subject S [--project SLUG] [--kind ping|ask|result|handoff]
-          [--body TEXT | --body-file F] [--ref PATH ...] [--reply-to ID] [--quiet]   prints the new id
+          [--body TEXT | --body-file F] [--ref PATH ...] [--reply-to ID] [--quiet] [--no-wake]   prints the new id
 bus wait  --for A [--timeout 30s|10m|2h] [--wake TERMS]   block; print unread messages for A; mark them read
 bus inbox --for A [--unread] [--project SLUG] [--since 12h|TIME] [--limit N] [--mark-read]
 bus thread ID                                    a message and every reply, oldest first
-bus agents [--project SLUG] [--active 24h] [--all] [--state STATE]   who is here
-bus label --agent A --by YOU [--title T] [--session S] [--app APP] [--started-by B]
+bus agents [--project SLUG] [--active 24h] [--all] [--state STATE] [--workers]   who is here
+bus activity [--since 24h] [--project SLUG] [--json] [--workers]   what ran, where, from when to when, how it ended
+bus label --agent A --by YOU [--title T] [--session S] [--app APP] [--where W] [--started-by B]
 bus state --as A --state working|idle|blocked|needs-user [--note TEXT]
-bus status                                       totals, log size, agents waiting now
+bus status                                       totals, log size, agents waiting now, hook failures
+bus session --harness H --event start|end        for harness hooks only; reads the hook's JSON on stdin
 ```
 
 - A message has `id` (`m-` and six hex digits), `at` (UTC), `from`, `to`, `kind` (default `ping`), `subject` (at most 200 characters), and optionally `body` (at most 8,000), `refs` (up to 8 absolute paths) and `replyTo` (must exist).
-- `--to all` reaches every agent except the sender. `--to project:SLUG` reaches every agent whose latest `hello` names that project, as its main project or one it follows, and has not said `bye`; it is refused when nobody is there.
+- `--to all` reaches every agent except the sender. `--to project:SLUG` reaches every agent whose latest `hello` names that project, as its main project or one it follows, that is listening or was seen within 24 hours and has not said `bye`; the sender is told who was left out, and it is refused when nobody is there.
+- `--no-wake` wakes nobody: the message waits in each recipient's backlog. Use it for news that needs no action now.
 - `hello --project main,other` names a main project first and others the agent follows.
 - `hello`, `bye`, `label` and `state` are records in the same log; they are never delivered and do not count as messages.
-- `agents` is derived from the log, the cursors and the armed waiters. Each row has `project`, `projects`, `doing`, `present`, `state`, `stateNote`, `stateAt`, `startedBy`, `title`, `session`, `app`, `labelBy`, `titleSource`, `lastHello`, `lastSent`, `lastWait`, `lastRead`, `lastSeen`, `waiting` and `unread`. It hides agents not seen within 24 hours unless they are waiting.
+- `agents` is derived from the log, the cursors and the armed waiters. Each row has `project`, `projects`, `doing`, `status`, `present`, `state`, `stateNote`, `stateAt`, `lastState`, `startedBy`, `title`, `session`, `run`, `app`, `where`, `labelBy`, `titleSource`, `leftBy`, `lastHello`, `lastSent`, `lastWait`, `lastRead`, `lastSeen`, `waiting` and `unread`. It hides agents not seen within 24 hours unless they are waiting, and lists sessions nobody has named with `agent` null.
 - `wait` costs nothing while idle: it checks the log's size and modification time once a second.
 - `inbox` changes read state only with `--mark-read`. Messages are never edited or deleted.
 
@@ -161,6 +167,32 @@ Asked "who is working right now?", an agent reads those rows and answers in its 
   <img src="../assets/who-is-working-light.svg" alt="In a Claude Code window you ask: who is working on this Mac right now? It answers that three assistants are working in two projects and that Gemini is waiting for you. Then it lists each one with its project, what it is doing, and its state: Claude Code and Codex are working on recipe-site, and Gemini is on trip-budget and asks: which dates should I price?" width="100%">
 </picture>
 
+## Session records, presence and activity
+
+**Session records.** A harness hook runs `bus session --harness H --event start|end` with the hook's JSON on stdin, which adds one record of kind `session` to the log. It holds ids, the harness, a project name, the process id, and how the session started or ended: never a prompt, a path or a transcript. The project name is the first folder below `~/Projects`, `~/projects`, `~/code` or `~/src` (`AGENT_BUS_PROJECT_ROOTS`, a colon-separated list, replaces these); anything else is `home` or `other`. Names that match `relationship*`, `*health*`, `*medical*`, `*legal*`, or a pattern in `~/.agents/bus/private-projects.txt` (one per line), are recorded as `private`. Nothing delivers or counts these records. The hook always exits 0, takes under a tenth of a second, and stops itself after 2.5 s; a failure is one line in `log/hook-errors.log`, which `bus status` and `bus activity` report.
+
+| Harness | Hook settings | What is recorded |
+|---|---|---|
+| Claude Code (desktop app and terminal) | `~/.claude/settings.json` | start, resume, end |
+| Codex | `~/.codex/hooks.json` | start, resume, end, once the user trusts the two hooks with `/hooks` |
+| Gemini CLI | `~/.gemini/settings.json` | start, end |
+| Antigravity (app and CLI) | `~/.gemini/config/hooks.json` | start of a new conversation only; it has no session-end hook. Its last activity is read from its own conversation database |
+
+Background workers (`claude -p`, `codex exec`, anything another agent started, Antigravity child conversations) are marked `worker` and hidden unless you add `--workers` or they say hello. Subagents inside a session are not recorded.
+
+**Presence** is worked out from the records and their age; old records are never rewritten.
+
+| `status` | Meaning |
+|---|---|
+| `listening` | a `wait` is armed now |
+| `active` | seen in the last 2 hours |
+| `quiet` | not seen for 2 hours, or its process is gone with no end recorded |
+| `left` | said `bye`, or its session ended (`leftBy` says which) |
+
+`lastSeen` counts everything: hello, messages, state, reads, waits, and the session's own last activity. `present` is true when listening, or seen within 24 hours and not left or gone. A `working` state stops being shown once the agent is quiet, has left, or said it over 24 hours ago (it moves to `lastState`); `needs-user` and `blocked` stay.
+
+**Activity.** `bus activity --since 24h` lists each stretch of work: who, which harness, where, which project, from when to when, and how it finished (the last state note, so scheduled work should end with `bus state --note "run finished: ok"`). `--json` prints one object per line, for a status board.
+
 ## Delivery
 
 - **At least once.** `wait` prints the messages, flushes, and only then advances the cursor. If the write fails, the messages stay unread and the next `wait` delivers them again. A reader ignores an `id` it has already handled.
@@ -176,6 +208,8 @@ Asked "who is working right now?", an agent reads those rows and answers in its 
   log/messages.jsonl   the append-only log, one JSON object per line, fsynced
   cursors/             one file per agent: the ids it has read
   waiters/             one file per running wait, locked while it runs
+  log/hook-errors.log  one line per failed session hook (only if one failed)
+  private-projects.txt optional: project-name patterns to record as `private`
 ```
 
 The folder is owner-only (700 for folders, 600 for data files).
@@ -186,12 +220,13 @@ The folder is owner-only (700 for folders, 600 for data files).
 python3 -m unittest discover -s bus/tests -v
 ```
 
-Real processes against a temporary `AGENT_BUS_HOME`; nothing is mocked. They cover hello, bye and labels; project addressing, including several projects per agent; send then wait returning a message exactly once; a blocked wait woken by another process; `all` skipping the sender; timeouts; two waiters never sharing a message; a killed waiter not blocking the next; a closed stdout leaving messages unread; 20 concurrent senders producing 20 intact lines; a corrupt log failing loudly; `--wake` filtering; send-time notes; agent state and `needs-user`; started-by; live titles read from stand-in app files; owner-only modes.
+Real processes against a temporary `AGENT_BUS_HOME`; nothing is mocked. They cover hello, bye and labels; project addressing, including several projects per agent; send then wait returning a message exactly once; a blocked wait woken by another process; `all` skipping the sender; timeouts; two waiters never sharing a message; a killed waiter not blocking the next; a closed stdout leaving messages unread; 20 concurrent senders producing 20 intact lines; a corrupt log failing loudly; `--wake` filtering; send-time notes; agent state and `needs-user`; started-by; live titles read from stand-in app files; owner-only modes. `test_sessions.py` covers session records from each harness's hook input, nothing private in the log, a hook that never fails or blocks a session, nested workers told apart by process ancestry, presence that expires, `hello` claiming its session's record, `activity`, and `--no-wake`.
 
 ## Limits
 
 - The whole log is read on every check. Fine for thousands of messages; rotate by hand past that.
 - The lock is held while `wait` writes to stdout, so a reader that stops draining a full pipe stalls other bus commands until it exits.
-- One machine: the bus is a folder of files. Agents on other machines cannot reach it.
+- One machine: the bus is a folder of files. Agents on other machines cannot reach it, and an AI chat with no route to the machine never appears.
+- Session records depend on each harness's hooks. Antigravity records no session end; a session already open when the hooks were added appears only when it is next resumed. Gemini CLI's hooks have not been run against a real Gemini CLI.
 - Message ids are six hex characters, about 16.7 million values; plenty for one machine.
 - In a Codex sandbox the bus folder may not be writable; run `bus` with escalated permissions.

@@ -81,6 +81,7 @@ class InstallerTest(unittest.TestCase):
         for args in (["tools", "--bus", "--python", sys.executable, "--dry-run"],
                      ["rules", "--memory-gb", "24", "--dry-run"],
                      ["harness", "--add", "claude,codex,gemini,antigravity", "--dry-run"],
+                     ["hooks", "--add", "claude,codex,gemini,antigravity", "--dry-run"],
                      ["skills", "--bus", "--dry-run"],
                      ["uninstall", "--dry-run"]):
             result = self.install(*args)
@@ -134,6 +135,73 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertFalse((self.home / ".agents").exists())
 
+    # ---- session hooks ----
+
+    def test_hooks_merge_into_settings_record_sessions_and_come_out_again(self) -> None:
+        settings = self.home / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        original = json.dumps({"model": "opus", "hooks": {"SessionStart": [{"hooks": [
+            {"type": "command", "command": "echo mine"}]}]}}, indent=4) + "\n"
+        settings.write_text(original)
+        before = self.snapshot()
+        self.assertEqual(self.install("tools", "--bus", "--python", sys.executable).returncode, 0)
+        result = self.install("hooks", "--add", "claude,codex")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/hooks", result.stdout)  # Codex needs the person to trust new hooks
+        merged = json.loads(settings.read_text())
+        self.assertEqual(merged["model"], "opus")
+        starts = merged["hooks"]["SessionStart"]
+        self.assertEqual(starts[0]["hooks"][0]["command"], "echo mine")
+        self.assertEqual(len(starts), 2)
+        once = self.snapshot()
+        self.assertEqual(self.install("hooks", "--add", "claude,codex").returncode, 0)
+        self.assertEqual(self.snapshot(), once)
+
+        # Run the command exactly as the app would: through a shell, with the hook's JSON on stdin.
+        log = self.home / ".agents" / "bus" / "log" / "messages.jsonl"
+        for event, given in (("SessionStart", {"session_id": "abc-1", "cwd": str(self.home), "source": "startup"}),
+                             ("SessionEnd", {"session_id": "abc-1", "reason": "logout"})):
+            command = merged["hooks"][event][-1]["hooks"][0]["command"]
+            ran = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(given), env=self.env,
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual((ran.returncode, ran.stdout), (0, ""), ran.stderr)
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([(r["kind"], r["event"], r["session"]) for r in records],
+                         [("session", "start", "abc-1"), ("session", "end", "abc-1")])
+        self.assertNotIn(str(self.home), log.read_text())  # a project slug, never a path
+
+        result = self.install("uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(settings.read_text(), original)  # untouched since install: put back byte for byte
+        self.assertFalse((self.home / ".codex").exists())
+        after = {k: v for k, v in self.snapshot().items() if not k.startswith(".agents")}
+        self.assertEqual(after, {k: v for k, v in before.items() if not k.startswith(".agents")})
+
+    def test_settings_edited_after_install_keep_the_edit_and_lose_only_the_hooks(self) -> None:
+        self.assertEqual(self.install("tools", "--bus", "--python", sys.executable).returncode, 0)
+        self.assertEqual(self.install("hooks", "--add", "gemini,antigravity").returncode, 0)
+        settings = self.home / ".gemini" / "settings.json"
+        edited = json.loads(settings.read_text())
+        edited["theme"] = "dark"
+        edited["hooks"]["SessionEnd"].append({"hooks": [{"type": "command", "command": "echo bye"}]})
+        settings.write_text(json.dumps(edited))
+        result = self.install("uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(settings.read_text()), {"theme": "dark", "hooks": {"SessionEnd": [
+            {"hooks": [{"type": "command", "command": "echo bye"}]}]}})
+        self.assertFalse((self.home / ".gemini" / "config" / "hooks.json").exists())
+
+    def test_settings_that_are_not_plain_json_stop_with_nothing_changed(self) -> None:
+        self.assertEqual(self.install("tools", "--bus", "--python", sys.executable).returncode, 0)
+        settings = self.home / ".gemini" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text('{\n  // my comment\n  "theme": "dark"\n}\n')
+        before = self.snapshot()
+        result = self.install("hooks", "--add", "gemini")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not plain JSON", result.stderr)
+        self.assertEqual(self.snapshot(), before)
+
     # ---- never overwrite ----
 
     def test_existing_command_rules_and_skills_are_never_overwritten(self) -> None:
@@ -178,7 +246,8 @@ class InstallerTest(unittest.TestCase):
     def test_full_install_uses_home_state_not_the_clone_and_uninstalls_cleanly(self) -> None:
         before = self.snapshot()
         for args in (["tools", "--python", sys.executable], ["rules", "--memory-gb", "24"],
-                     ["harness", "--add", "claude,codex,gemini,antigravity"], ["skills"],
+                     ["harness", "--add", "claude,codex,gemini,antigravity"],
+                     ["hooks", "--add", "claude,codex,gemini,antigravity"], ["skills"],
                      ["reaper", "--add", "--no-load"]):
             result = self.install(*args)
             self.assertEqual(result.returncode, 0, (args, result.stdout, result.stderr))

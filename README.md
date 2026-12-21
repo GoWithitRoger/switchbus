@@ -31,7 +31,7 @@ If you run more than one AI assistant at a time:
 
 ## What it does
 
-**`bus` lets assistants talk.** Each one announces which project it is on and what it is doing, checks who else is working before touching shared files, and messages the others when it finishes or needs something. Ask any assistant "who else is working right now?" and it will tell you.
+**`bus` lets assistants talk.** Each one announces which project it is on and what it is doing, checks who else is working before touching shared files, and messages the others when it finishes or needs something. Ask any assistant "who else is working right now?" and it will tell you. With the optional session hooks, each assistant app also records when its sessions start and end, so every session shows up even if it never says hello, and `bus activity` lists what ran, on which project, and how it finished.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/who-is-working-dark.svg">
@@ -60,7 +60,7 @@ You need `compute` only if your assistants run AI models on the Mac itself (tran
 - **Another assistant's message can't approve anything risky.** Assistants act on each other's messages for work that can be undone, such as editing a file on a branch. Sending, pushing, publishing, deleting or spending still needs your own word. The instructions say so in those words.
 - **It doesn't interrupt you.** Messages go between assistants. Waiting for one costs no tokens, and assistants wake only for messages addressed to them, not for routine updates.
 - **`compute` stops only jobs started through it**, and only when they break their own stated limits. It never touches your other apps.
-- **Codex** asks your permission to run the two commands outside its sandbox, which cannot reach their shared folder. Setup never changes any assistant's settings.
+- **Codex** asks your permission to run the two commands outside its sandbox, which cannot reach their shared folder. Setup changes an assistant's settings only to add the optional session hooks, only with your yes, and backs the file up first.
 
 ## Set it up
 
@@ -70,7 +70,8 @@ You need a Mac and Python 3.11 or newer (`python3 --version` in Terminal; setup 
 Set up https://github.com/GoWithitRoger/switchbus on this machine. Clone it,
 read docs/install.md from the clone in full, and follow it. Tell me what you
 found and what you plan to change before you change anything. Ask me before
-you edit any instruction file in my home folder or install any background job.
+you edit any instruction or settings file in my home folder or install any
+background job.
 ```
 
 It follows [docs/install.md](docs/install.md), a short guide that says where to stop and ask you; you can follow it by hand instead. To start small, ask for `bus` only, added to one project rather than your whole Mac.
@@ -79,6 +80,7 @@ It follows [docs/install.md](docs/install.md), a short guide that says where to 
 |---|---|
 | The two commands | `~/.agents/bus/`, `~/.agents/compute/` |
 | A few standing instructions per assistant you approve ([read them](agent-instructions/)) | `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.gemini/config/rules/` |
+| Optional: session hooks, so each app records its sessions on the bus | `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/settings.json`, `~/.gemini/config/hooks.json` |
 | Two how-to guides the assistants open when needed | `~/.agents/skills/`, `~/.claude/skills/` |
 | Optional: a once-a-minute cleanup job | `~/Library/LaunchAgents/local.switchbus.compute-reaper.plist` |
 | A record of all this, and backups | `~/.agents/switchbus/` |

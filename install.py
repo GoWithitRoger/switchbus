@@ -9,6 +9,7 @@ Every change goes through this script so that it is the same in every agent harn
     python3 install.py rules [--reserve-gb N] [--memory-gb N] [--dry-run]
     python3 install.py verify
     python3 install.py harness --add claude,codex,gemini,antigravity [--dry-run]
+    python3 install.py hooks --add claude,codex,gemini,antigravity [--dry-run]
     python3 install.py skills [--bus] [--compute] [--dry-run]
     python3 install.py reaper --add [--no-load] [--dry-run]
     python3 install.py uninstall [--dry-run]
@@ -25,6 +26,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -50,6 +52,10 @@ HARNESSES = {
 }
 ANTIGRAVITY_RULES_DIR = ".gemini/config/rules"
 ANTIGRAVITY_FILES = ("switchbus-bus.md", "switchbus-compute.md")
+# Harness name: settings file that holds its session hooks, and the keys above the per-event lists in it
+HOOK_FILES = {"claude": (".claude/settings.json", ("hooks",)), "codex": (".codex/hooks.json", ("hooks",)),
+              "gemini": (".gemini/settings.json", ("hooks",)),
+              "antigravity": (".gemini/config/hooks.json", ("switchbus-session",))}
 
 
 PLANNED: set = set()  # folders a dry run has already reported
@@ -414,6 +420,134 @@ def cmd_harness(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---- session hooks -------------------------------------------------------------------------------------
+
+def hook_command(harness: str, event: str) -> str:
+    """The command an app runs when a session starts or ends. `bus session` always exits 0 and stops itself
+    within 2.5 s; `|| true` and the error file cover a launcher that is missing or broken."""
+    errors = tool_dir("bus") / "log" / "hook-errors.log"
+    return (f"{shlex.quote(str(launcher('bus')))} session --harness {harness} --event {event} "
+            f"2>>{shlex.quote(str(errors))} || true")
+
+
+def hook_entries(harness: str) -> List[Any]:
+    """(event, entry) pairs to add, in each app's own hook format. Timeouts: seconds, except Gemini CLI's
+    milliseconds; Codex stops a SessionEnd hook at 3 s. Antigravity has no SessionEnd hook."""
+    def command(event: str, timeout: int, **more: Any) -> Dict[str, Any]:
+        return {"type": "command", "command": hook_command(harness, event), "timeout": timeout, **more}
+    if harness == "antigravity":
+        return [("SessionStart", command("start", 5))]
+    if harness == "gemini":
+        return [("SessionStart", {"hooks": [command("start", 5000)]}), ("SessionEnd", {"hooks": [command("end", 5000)]})]
+    start = command("start", 5, **({"async": True} if harness == "claude" else {}))
+    return [("SessionStart", {"matcher": "startup|resume|clear|fork", "hooks": [start]}),
+            ("SessionEnd", {"hooks": [command("end", 5 if harness == "claude" else 3)]})]
+
+
+def read_json(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text()) if path.exists() else {}
+    except ValueError:
+        raise Stop(f"{path} is not plain JSON, so it cannot be changed safely; add the hooks yourself "
+                   f"(`hooks --add ... --dry-run` prints them)") from None
+    if not isinstance(data, dict):
+        raise Stop(f"{path} does not hold a JSON object; add the hooks yourself")
+    return data
+
+
+def event_list(data: Dict[str, Any], keys: List[str], event: str, create: bool) -> Optional[List[Any]]:
+    """The list of hooks for one event in a settings object, made on the way when create is set."""
+    current: Any = data
+    for key in [*keys, event]:
+        if not isinstance(current, dict) or (key not in current and not create):
+            return None
+        current = current.setdefault(key, [] if key == event else {})
+    if not isinstance(current, list):
+        raise Stop(f"the {event} hooks in a settings file are not a list; add the hooks yourself")
+    return current
+
+
+def cmd_hooks(args: argparse.Namespace) -> int:
+    names = [name.strip() for name in args.add.split(",") if name.strip()]
+    unknown = [name for name in names if name not in HOOK_FILES]
+    if unknown or not names:
+        raise Stop(f"--add takes a comma list of {', '.join(HOOK_FILES)}; got {args.add!r}")
+    if not launcher("bus").exists() and not args.dry_run:
+        raise Stop("install the bus command first (tools --bus)")
+    for name in names:
+        relative, keys = HOOK_FILES[name]
+        path = home() / relative
+        print(f"{name}:")
+        data = read_json(path)
+        added = []
+        for event, entry in hook_entries(name):
+            hooks = event_list(data, list(keys), event, create=True)
+            if f"session --harness {name} --event" in json.dumps(hooks):
+                print(f"  {path} already has a switchbus {event} hook; left alone")
+                continue
+            print(f"  add a {event} hook to {path}: {hook_command(name, 'start' if event == 'SessionStart' else 'end')}")
+            hooks.append(entry)
+            added.append({"keys": list(keys), "event": event, "entry": entry})
+        if not added or args.dry_run:
+            continue
+        existed = path.exists()
+        saved = str(backup(path)) if existed else None
+        if saved:
+            print(f"  backup: {saved}")
+        make_dirs(path.parent, 0o755, False)
+        make_dirs(tool_dir("bus") / "log", 0o755, False)
+        text = json.dumps(data, indent=2) + "\n"
+        path.write_text(text)
+        record({"kind": "hooks", "path": str(path), "added": added, "created": not existed, "backup": saved,
+                "sha256": sha256(text)})
+    if "codex" in names:
+        print("Codex runs a new hook only after the person trusts it: open codex, type /hooks, approve both.")
+    if "antigravity" in names:
+        print("Antigravity has no session-end hook: its finished conversations show as quiet, not left.")
+    print("Hooks load when a session starts; sessions already open are recorded when next resumed.")
+    return 0
+
+
+def prune(data: Dict[str, Any], keys: List[str], event: str) -> None:
+    """Drop the event list and the objects above it that removing switchbus's hooks left empty."""
+    chain = [*keys, event]
+    for depth in range(len(chain), 0, -1):
+        parent: Any = data
+        for key in chain[:depth - 1]:
+            parent = parent.get(key) if isinstance(parent, dict) else None
+        if isinstance(parent, dict) and parent.get(chain[depth - 1]) in ([], {}):
+            del parent[chain[depth - 1]]
+
+
+def remove_hooks(item: Dict[str, Any], dry_run: bool) -> Optional[str]:
+    """Take out the hooks one install added. When the file is still exactly as written, the backup (or nothing,
+    if the file was new) is put back byte for byte; otherwise only the added entries are removed."""
+    path = Path(item["path"])
+    if not path.exists():
+        return None
+    unchanged = sha256(path.read_text()) == item["sha256"]
+    if unchanged and item["created"]:
+        if not dry_run:
+            path.unlink()
+        return f"remove {path}"
+    if unchanged and item["backup"] and Path(item["backup"]).exists():
+        if not dry_run:
+            shutil.copy2(item["backup"], path)
+        return f"put back {path} from {item['backup']}"
+    data = read_json(path)
+    found = [(event_list(data, a["keys"], a["event"], create=False), a["entry"]) for a in item["added"]]
+    found = [(hooks, entry) for hooks, entry in found if hooks is not None and entry in hooks]
+    if not found:
+        return None
+    if not dry_run:
+        for hooks, entry in found:
+            hooks.remove(entry)
+        for added in item["added"]:
+            prune(data, added["keys"], added["event"])
+        path.write_text(json.dumps(data, indent=2) + "\n")
+    return f"remove the switchbus hooks from {path}"
+
+
 # ---- skills ----------------------------------------------------------------------------------------------
 
 def cmd_skills(args: argparse.Namespace) -> int:
@@ -477,6 +611,8 @@ def plan_removal(item: Dict[str, Any]) -> Optional[str]:
         return f"unload launchd agent {item['label']}"
     if kind == "kept":
         return None
+    if kind == "hooks":
+        return remove_hooks(item, dry_run=True)
     if kind == "dir":
         return f"remove folder {path} if empty"
     if kind == "symlink":
@@ -510,6 +646,8 @@ def undo(item: Dict[str, Any]) -> None:
             print(f"  kept {path}: not empty")
     elif kind in ("symlink", "file"):
         path.unlink()
+    elif kind == "hooks":
+        remove_hooks(item, dry_run=False)
     elif kind == "block":
         remaining = path.read_text().replace(item["text"], "", 1)
         if item["created"] and not remaining:
@@ -575,6 +713,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     harness.add_argument("--add", required=True, help="comma list: claude, codex, gemini, antigravity")
     harness.add_argument("--dry-run", action="store_true")
     harness.set_defaults(handler=cmd_harness)
+    hooks = commands.add_parser("hooks", help="add session hooks so each app records its sessions on the bus")
+    hooks.add_argument("--add", required=True, help=f"comma list: {', '.join(HOOK_FILES)}")
+    hooks.add_argument("--dry-run", action="store_true")
+    hooks.set_defaults(handler=cmd_hooks)
     reaper = commands.add_parser("reaper", help="optional launchd job that runs `compute reap` every minute")
     reaper.add_argument("--add", action="store_true")
     reaper.add_argument("--no-load", action="store_true", help="write the plist but do not load it")

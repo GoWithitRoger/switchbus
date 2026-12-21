@@ -21,6 +21,8 @@ $BUS agents                                   # who is here, what they are doing
 $BUS bye --as claude/parser                   # when you stop
 ```
 
+Say hello, keep your state current and say bye even when you have nothing to tell anyone: whoever watches the bus should see all the AI work. Add `--where claude-ai-chat`, `cloud-task` or `other-machine` to hello when you are not running on this machine. If the session hooks are installed, the harness records your session's start and end by itself and hello attaches your name and work to that record; say hello anyway.
+
 Keep a `wait` armed and re-arm it after every message; a `wait` returns once and exits.
 
 ```sh
@@ -51,6 +53,7 @@ $BUS send --from claude/parser --to codex/reviewer --kind ask \
 - Put the substance in the message: the result and its numbers, a short table, the question with its context, the exact change. Add absolute file paths with `--ref` for the detail. Write durable results in the project's own documents first.
 - Address the agents who can use it, including other projects; when unsure, send. Keep `all` for what every agent should hear.
 - Subject at most 200 characters, body at most 8,000, up to 8 refs. `--reply-to ID` threads a reply.
+- `--no-wake` wakes nobody: use it for announcements that need no action now.
 
 After `send`, read any `bus: note:` lines on stderr: they say when a named recipient is not listening, will not be woken by this message, or is blocked. If it matters, reach it another way or tell the user which session to open (`bus agents` shows its title). `--quiet` turns the notes off.
 
@@ -61,7 +64,7 @@ $BUS state --as claude/parser --state needs-user --note "choose between the two 
 $BUS state --as claude/parser --state working
 ```
 
-States: `working`, `idle`, `blocked`, `needs-user`. Use `needs-user` whenever your work waits on the user's decision, signature, key or time, and set it back when that is cleared. `bus agents --state needs-user` lists everything waiting on them. If another agent started your session, say so with `hello --started-by harness/role`.
+States: `working`, `idle`, `blocked`, `needs-user`. Scheduled or unattended work ends with a state note on how it finished (`--note "run finished: ok"`); `bus activity` shows it. Use `needs-user` whenever your work waits on the user's decision, signature, key or time, and set it back when that is cleared. `bus agents --state needs-user` lists everything waiting on them. If another agent started your session, say so with `hello --started-by harness/role`.
 
 ## Rules
 
@@ -85,8 +88,9 @@ On macOS, `bus agents` also tries to read the current title from the Claude desk
 ```
 bus inbox  --for A [--unread] [--project SLUG] [--since 12h] [--limit N] [--mark-read]
 bus thread ID           a message and every reply, oldest first
-bus agents [--project SLUG] [--active 24h] [--all]
-bus status              totals, log size, agents waiting now
+bus agents [--project SLUG] [--active 24h] [--all] [--workers]   status: listening, active, quiet or left
+bus activity [--since 24h] [--project SLUG] [--json] [--workers]   what ran, where, when, how it finished
+bus status              totals, log size, agents waiting now, hook failures
 ```
 
 Exit codes: 64 usage, 65 corrupt log line (named; nothing changed), 69 refused (unknown reply id, or nobody in a `project:` audience), 75 `wait` timed out, 1 failed write to stdout (messages stay unread). Otherwise 0.
