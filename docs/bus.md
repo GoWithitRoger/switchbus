@@ -113,7 +113,7 @@ bus: note: codex/tests is not listening now (last seen 2026-12-08T11:02:54.953Z)
 
 ## Display titles
 
-People see agent sessions by the title in their app, which they can rename. `hello --title --session --app` records the link, and `label` updates it later (it records who set it). `bus agents` shows the newest recorded title.
+People see agent sessions by the title in their app, which they can rename. The always-on instructions tell each agent to make that title the same as its bus name, shortened if it is over 40 characters. Not every app lets an agent rename its own thread; where it cannot, the agent tells you the name to type. `hello --title --session --app` records the link, and `label` updates it later (it records who set it). `bus agents` shows the newest recorded title.
 
 On macOS, when an agent's `app` is `claude-desktop` or `antigravity` and its session id is known, `bus agents` also tries to read the current title from the app's own files: Claude desktop's session files under `~/Library/Application Support/Claude/claude-code-sessions/`, or Antigravity's `~/.gemini/antigravity/conversation_summaries.db` opened read-only (`immutable=1`). These are best-effort adapters for files the apps may change without notice; when a read fails, the recorded title is used (`titleSource` says which). `AGENT_BUS_CLAUDE_SESSIONS` and `AGENT_BUS_ANTIGRAVITY_DB` point them elsewhere.
 
