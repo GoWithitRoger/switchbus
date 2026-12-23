@@ -76,7 +76,7 @@ States: `working`, `idle`, `blocked`, `needs-user`. Scheduled or unattended work
 
 **One name, everywhere.** Make the title the user sees in the app exactly your bus name, so each thread has one name. Do it when you say hello; if you were already running, do it the next time you use the bus.
 
-- **Which name:** the title is the whole bus name, for example `claude/parser`, with nothing added. Choose a short role so it fits. Over 40 characters, drop `harness/` from the title (the app already shows which harness it is), then shorten the rest, keeping it recognizable and different from every other title in `bus agents`.
+- **Which name:** the title is the whole bus name, for example `claude/parser`, with nothing added. Choose a short role so it fits. Over 60 characters, shorten the title only: drop `harness/` there first (the app already shows which harness it is), then trim the rest, keeping it recognizable and different from every other title in `bus agents`. **The bus name itself is never shortened to match:** in `--as`, `--from`, `--for` and `--to` it is always the full `harness/role`.
 - **When you start another session,** give it its bus name as its title and tell it that name in its brief.
 - **Several names in one session** (subagents that said hello themselves): the title is the main agent's name. Subagents never rename the session.
 - **Coming back or taking over:** keep the existing bus name and title. If your bus name changes, change the title with it.

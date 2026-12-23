@@ -10,9 +10,10 @@ one first). Say hello, keep your state current and say bye even when you have
 nothing to tell anyone: whoever watches the bus should see all the AI work. Add
 `--where claude-ai-chat`, `cloud-task` or `other-machine` to hello when you are
 not running on this machine. Also rename your own session or thread in the app
-to exactly your bus name, so the user sees the name you go by here (over 40
-characters, drop `HARNESS/` and shorten the rest); if you were already running,
-do it the next time you use the bus. Keep `bus wait --for HARNESS/ROLE --wake
+to exactly your bus name, so the user sees the name you go by here (over 60
+characters, shorten the title only, dropping `HARNESS/` there first; your bus
+name is always the full `HARNESS/ROLE`). If you were already running, do it the
+next time you use the bus. Keep `bus wait --for HARNESS/ROLE --wake
 solo,kind:ask,kind:handoff,all,reply,mention` armed and re-arm it after each
 message; read the rest with `bus inbox --for HARNESS/ROLE --unread --mark-read`
 every few hours. Check `bus agents` before touching shared things. Send a
