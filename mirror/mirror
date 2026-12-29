@@ -1,0 +1,1503 @@
+#!/usr/bin/env python3
+"""mirror: keep chosen folders on this Mac and a folder in Google Drive the same, in both directions.
+
+It works through the Google Drive app on the Mac, so it needs no sign-in of its own. Files stay plain files.
+Nothing is mirrored until you list it under "include" in config.json.
+
+Commands:
+  preview   Look only. Lists every folder and its size. Copies nothing.
+  run       One sync pass (what the background job calls).
+  run --allow-bulk   Same, but lets through a change larger than the bulk limits.
+
+Rules it keeps:
+  * Nothing on the Mac is replaced without first saving the old version.
+  * A delete in Drive never deletes a Mac file.
+  * A database's helper files (-wal, -shm, -journal) never come from Drive: SQLite would replay them into the Mac's database.
+  * If both sides changed the same lines, the Mac version stays and the Drive version
+    is set aside in review/.
+  * A file with a likely password, key or recovery phrase stays on the Mac, whole, and is listed by name.
+Standard library only; Python 3.11 or later. macOS only.
+"""
+import argparse
+import datetime as dt
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unicodedata
+import zlib
+from urllib.parse import quote
+
+HOME = os.path.abspath(os.path.expanduser(os.environ.get("MIRROR_HOME") or "~/.agents/mirror"))
+DEFAULT_CONFIG = os.path.join(HOME, "config.json")
+SF_DATALESS = 0x40000000  # macOS: file is only in iCloud, not on this disk
+MARK = 31                 # long conflict markers, so text in a file can't look like one
+
+
+class Stop(Exception):
+    """A problem that must stop the pass before anything changes."""
+
+
+def now():
+    return dt.datetime.now().astimezone()
+
+
+def expand(p):
+    return os.path.abspath(os.path.expanduser(p))
+
+
+def nfc(s):
+    return unicodedata.normalize("NFC", s)
+
+
+def blob_id(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+# ---------------------------------------------------------------- secrets
+
+SECRET_RULES = [
+    ("private key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY"),
+    ("Anthropic key", r"\bsk-ant-[A-Za-z0-9_-]{20,}"),
+    ("OpenAI-style key", r"\bsk-(?:proj-|svcacct-|or-v1-)?[A-Za-z0-9_-]{20,}"),
+    ("GitHub token", r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"),
+    ("AWS key", r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    ("Google key", r"\bAIza[A-Za-z0-9_-]{30,}"),
+    ("Google OAuth secret", r"\bGOCSPX-[A-Za-z0-9_-]{20,}"),
+    ("Slack token", r"\bxox[abeoprs]-[A-Za-z0-9-]{10,}"),
+    ("Hugging Face token", r"\bhf_[A-Za-z0-9]{30,}"),
+    ("Stripe key", r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+    ("xAI key", r"\bxai-[A-Za-z0-9]{30,}"),
+    ("Perplexity key", r"\bpplx-[A-Za-z0-9]{30,}"),
+    ("Tailscale key", r"\btskey-[a-z]+-[A-Za-z0-9-]{10,}"),
+    ("signed web token", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    ("password in a web address", r"\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]{4,}@"),
+    ("recovery phrase", r"(?i)\b(?:seed|recovery|backup|secret|mnemonic)\s*(?:phrase|words)?[^\na-z]{1,12}(?:[a-z]{3,8}[ ,]+){11,23}[a-z]{3,8}\b"),
+    ("recovery codes", r"(?i)\b(?:recovery|backup)\s+codes?\b[^\n]{0,20}[:=][^\n]*\d[A-Za-z0-9-]{4,}"),
+]
+SECRET_RULES = [(n, re.compile(p)) for n, p in SECRET_RULES]
+TOKEN_BYTES = [(n, re.compile(x.encode())) for n, x in
+               ((n, x.pattern) for n, x in SECRET_RULES) if n not in
+               ("password in a web address", "recovery phrase", "recovery codes", "signed web token")]
+ASSIGN = re.compile(
+    r"(?i)(?:^|[^a-z])(pass(?:word|code|phrase|wd)|pin(?:\s*code)?|door\s*code|gate\s*code|alarm\s*code|"
+    r"api[ _-]?key|secret(?:[ _-]?key)?|access[ _-]?token|auth[ _-]?token|refresh[ _-]?token|client[ _-]?secret|bearer)"
+    r"[\"'`*_ ]*(?:[:=|]|\bis\b)[\"'`*_ |]*([^\s\"'`|,;]{4,})")
+PLACEHOLDER = re.compile(
+    r"(?i)^(?:<.*|\[.*|\{.*|\$.*|%.*|\*+|x+|\.+|-+|your.*|example.*|redacted.*|none|null|true|false|changeme|"
+    r"required|optional|stored.*|keychain.*|1password.*|see|the|not|in|on|from|and|for|kept|set|missing|expired|"
+    r"needed|unknown|removed|hidden|rotated|reset|only|never|env.*|os\.environ.*|process\.env.*)[.)]*$")
+# In code, only a quoted literal counts, so `password = get_password()` is fine.
+# Nothing may come before the keyword here: a leading [\w-]* took hours on long unbroken lines.
+CODE_ASSIGN = re.compile(
+    r"(?i)(?:pass(?:word|code|phrase|wd)|api[_-]?key|secret|access[_-]?token|auth[_-]?token|refresh[_-]?token|"
+    r"private[_-]?key)[\w-]*[\"']?\s*[:=]\s*[\"']([^\"'\s{}$<>()]{6,})[\"']")
+ENV_ASSIGN = re.compile(
+    r"^\s*(?:export\s+)?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASSPHRASE)[A-Z0-9_]*\s*=\s*[\"']?([^\s\"'#$]{8,})")
+PROSE = (".md", ".markdown", ".txt", ".csv", ".tsv", ".rtf", ".org", ".rst", ".log", "")
+KEY_FILES = re.compile(r"(?i)^(?:id_(?:rsa|dsa|ecdsa|ed25519)|.*\.(?:p12|pfx|kdbx|kdb|jks|keystore|keychain|keychain-db|ppk|agilekeychain|1pux))$")
+
+
+def _mixed(val):
+    return any(c.isdigit() for c in val) and any(c.isalpha() for c in val)
+
+
+def line_secret(line, prose=True):
+    for name, rx in SECRET_RULES:
+        if rx.search(line):
+            return name
+    m = ENV_ASSIGN.match(line)
+    if m and _mixed(m.group(1)) and not PLACEHOLDER.match(m.group(1)):
+        return "password or key"
+    if not prose:
+        for m in CODE_ASSIGN.finditer(line):
+            if _mixed(m.group(1)) and not PLACEHOLDER.match(m.group(1)):
+                return "password or key"
+        return None
+    for m in ASSIGN.finditer(line):
+        word, val = m.group(1).lower(), m.group(2)
+        if PLACEHOLDER.match(val):
+            continue
+        alone = word.startswith("pass") and not line[m.end():].strip(" |*_`\"'.")
+        strong = alone or any(c.isdigit() for c in val) or any(not c.isalnum() for c in val.strip(".)*_"))
+        if strong and not (word.startswith("pin") and not any(c.isdigit() for c in val)):
+            return "password or key"
+    return None
+
+
+TRIGGER = re.compile(
+    r"(?i)-----BEGIN|sk-|gh[pousr]_|github_pat_|AKIA|ASIA|AIza|GOCSPX|xox|hf_|[rs]k_|xai-|pplx-|tskey|eyJ|"
+    r"://[^\s/:@]+:[^\s/@]{4,}@|pass|\bpin|code|key|secret|token|bearer|seed|recovery|backup|mnemonic")
+
+
+def find_secret(text, prose=True):
+    """Return (rule name, line number) for the first likely secret, else None. Never the value."""
+    at = lineno = 0
+    while True:
+        m = TRIGGER.search(text, at)                    # skip quickly to lines worth a closer look
+        if not m:
+            return None
+        start = text.rfind("\n", at, m.start()) + 1 or at
+        end = text.find("\n", m.end())
+        end = len(text) if end < 0 else end
+        lineno += text.count("\n", at, start)
+        line, at = text[start:end], end + 1
+        lineno += 1
+        for i in range(0, max(len(line), 1), 20000):    # very long lines in overlapping pieces
+            name = line_secret(line[max(0, i - 300):i + 20000], prose)
+            if name:
+                return name, lineno
+
+
+def find_secret_bytes(data):
+    """Keys inside a file that isn't plain text. Can't see inside PDFs, pictures or zip files."""
+    for name, rx in TOKEN_BYTES:
+        if rx.search(data):
+            return name, 0
+    return None
+
+
+def is_prose(path):
+    return os.path.splitext(path)[1].lower() in PROSE
+
+
+def secret_in(path, data):
+    if KEY_FILES.match(path.rsplit("/", 1)[-1]):
+        return "key or password store", 0
+    if b"\0" in data[:8192]:
+        return find_secret_bytes(data)
+    return find_secret(data.decode("utf-8", "replace"), is_prose(path))
+
+
+def scan_stream(path, name, size):
+    """Read a large file once: (sha256, likely secret or None). Reads exactly `size` bytes."""
+    h, hit, left, tail = hashlib.sha256(), None, size, b""
+    if KEY_FILES.match(name.rsplit("/", 1)[-1]):
+        hit = ("key or password store", 0)
+    with open(path, "rb") as f:
+        text, line = None, 0
+        while left > 0:
+            chunk = f.read(min(left, 4 << 20))
+            if not chunk:
+                raise OSError("file got shorter while it was read")
+            left -= len(chunk)
+            h.update(chunk)
+            if text is None:
+                text = b"\0" not in chunk[:8192]
+            if hit:
+                continue
+            block = tail + chunk
+            if not text:
+                hit, tail = find_secret_bytes(block), block[-400:]
+                continue
+            cut_at = block.rfind(b"\n") + 1 if left else len(block)
+            if not cut_at and len(block) < (16 << 20):
+                tail = block
+                continue
+            part, tail = (block[:cut_at], block[cut_at:]) if cut_at else (block, b"")
+            found = find_secret(part.decode("utf-8", "replace"), is_prose(name))
+            if found:
+                hit = (found[0], line + found[1])
+            line += part.count(b"\n")
+    return h.hexdigest(), hit
+
+
+# ---------------------------------------------------------------- choosing files
+
+PACK_DIRS = {"node_modules", ".venv", "venv", "__pycache__", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+             "bower_components", "pods", ".gradle", ".next", ".nuxt", ".parcel-cache", ".turbo", "deriveddata", ".build",
+             ".terraform", ".eggs"}
+JUNK = {".ds_store", ".localized", ".spotlight-v100", ".trashes", ".fseventsd", ".temporaryitems"}
+SQLITE = b"SQLite format 3\0"
+PACK_END, BUNDLE_END = ".packed.tar.gz", ".git-history.bundle"
+DB_HELPER = re.compile(r"(?i)^(.+)-(?:wal|shm|journal)$")
+DB_TYPES = (".db", ".db3", ".sqlite", ".sqlite3")
+
+
+CODE_WHY = "downloaded Python code, kept on the Mac only"
+ENV_PARTS = {"bin", "lib", "lib64", "include", "share", "etc", "scripts", "man", "pyvenv.cfg", ".gitignore", ".lock", "cachedir.tag"} | JUNK
+
+
+def python_env(folder):
+    """None if this isn't a Python environment, else the names in it that aren't part of the environment."""
+    names = _names(folder)
+    if "pyvenv.cfg" not in names:
+        lib = os.path.join(folder, "lib")
+        if os.path.basename(folder).lower() not in PACK_DIRS or not any(
+                os.path.isdir(os.path.join(lib, n, "site-packages")) for n in _names(lib)):
+            return None
+    return [n for n in names if n.lower() not in ENV_PARTS]
+
+
+def db_helper_of(path):
+    """The database a -wal, -shm or -journal file would belong to, or None."""
+    m = DB_HELPER.match(path)
+    return m.group(1) if m else None
+
+
+class Rules:
+    def __init__(self, cfg):
+        self.leave_out = [nfc(p).rstrip("/") for p in cfg["leave_out"]]
+        self.include = [nfc(p).rstrip("/") for p in cfg["include"]]         # empty means nothing
+        self.mac_only = [nfc(p) for p in cfg["mac_only_changes"]]
+        self.big_ext = tuple(cfg["big_types"])
+        self.log_dirs = set(cfg["log_folders"])
+        self.small_max = cfg["small_mb"] << 20
+        self.roots = [x["name"] for x in cfg["roots"]]
+
+    def included(self, path):
+        """An entry is a file, a folder with everything in it, or a pattern: `*` stands for one folder or file name."""
+        parts = path.split("/")
+        return any(self._fits(parts, p.split("/")) for p in self.include if p.count("/") < len(parts))
+
+    @staticmethod
+    def _fits(parts, entry):
+        return all(a == b or "*" in b and fnmatch.fnmatchcase(a, b) for a, b in zip(parts, entry))
+
+    def leads_to_included(self, path):
+        parts = path.split("/")
+        return self.included(path) or any(self._fits(parts, p.split("/")) for p in self.include if p.count("/") >= len(parts))
+
+    def why_not(self, path):
+        """Reason a path can't be mirrored, or None. Topic never matters here."""
+        parts = path.split("/")
+        if parts[0] not in self.roots:
+            return "outside the mirrored folders"
+        if not self.included(path):
+            return "not on the list of what is mirrored"
+        if path != nfc(path) or any(p in ("", ".", "..") or "\0" in p for p in parts):
+            return "unsafe name"
+        low = [p.lower() for p in parts[1:]]
+        if ".git" in low:
+            return "git's own folder, mirrored as one history file"
+        if low and (low[-1] in JUNK or low[-1].startswith((".mirror-", "._"))):
+            return "Finder's own bookkeeping"
+        if any(p in PACK_DIRS for p in low[:-1]):
+            return "inside a folder that is mirrored as one packed file"
+        if any(path == p or path.startswith(p + "/") for p in self.leave_out):
+            return "left out in the settings"
+        return None
+
+    def is_protected(self, path):
+        return any(fnmatch.fnmatchcase(path.lower(), pat.lower()) for pat in self.mac_only)     # most Mac disks ignore capitals
+
+    def is_big(self, path, size):
+        """Copied by size and time instead of being read on every change, and never merged."""
+        low = path.lower()
+        logs = any(p in self.log_dirs for p in low.split("/")[1:-1]) and low.endswith((".log", ".jsonl", ".out", ".err", ".txt"))
+        return size > self.small_max or logs or low.endswith(self.big_ext)
+
+
+class Scan:
+    """What is on the Mac right now."""
+
+    def __init__(self):
+        self.files = {}      # path -> content id
+        self.big = {}        # path -> size and time, for large files, logs and databases
+        self.packs = {}      # path of the packed file -> folder it holds
+        self.repos = {}      # path of the history file -> .git folder
+        self.real = {}       # path -> absolute path
+        self.sizes = {}
+        self.held = {}       # path -> reason; left alone in both directions this pass
+        self.secrets = {}    # the held ones that hold a likely secret
+        self.blocked = []    # path prefixes that could not be read
+        self.links = {}      # links to other files or folders
+        self.empty = []      # folders with nothing in them
+        self.dirs = set()
+        self.left_out = {}
+        self.code = set()    # folders of downloaded Python code, left out on purpose
+
+    def is_code(self, path):
+        parts = path.split("/")
+        return any("/".join(parts[:i]) in self.code for i in range(1, len(parts) + 1))
+
+    def is_blocked(self, path):
+        return any(path == b or path.startswith(b + "/") for b in self.blocked)
+
+
+def read_file(path, limit=None):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as f:
+        return f.read() if limit is None else f.read(limit)
+
+
+def looks_like_git(folder, names):
+    return "HEAD" in names and "objects" in names and "refs" in names
+
+
+def scan_mac(cfg, rules, state, just_wrote):
+    s = Scan()
+    allow = set(cfg["secret_ok"])
+    seen_lower = {}
+    t = now().timestamp()
+    # Forget cached results whenever this program changes.
+    version = hashlib.sha1(read_file(os.path.abspath(__file__))).hexdigest()
+    cache = state.get("scan_cache", {}) if state.get("scan_version") == version else {}
+    state["scan_version"], fresh_cache = version, {}
+    for root in cfg["roots"]:
+        name, base = root["name"], expand(root["path"])
+        if not rules.leads_to_included(name):
+            continue
+        if not os.path.isdir(base):
+            s.blocked.append(name)
+            continue
+        # A listed item that has gone missing is left alone in Drive, not taken as deleted.
+        s.blocked += [p for p in rules.include if p.startswith(name + "/") and "*" not in p and not os.path.lexists(os.path.join(base, p[len(name) + 1:]))]
+
+        def on_error(err, base=base, name=name):
+            rel = os.path.relpath(err.filename, base) if err.filename else "."
+            s.blocked.append(name if rel == "." else nfc(name + "/" + rel))
+
+        for dp, dns, fns in os.walk(base, followlinks=False, onerror=on_error):
+            rel = os.path.relpath(dp, base)
+            pre = name if rel == "." else nfc(name + "/" + rel.replace(os.sep, "/"))
+            # A folder that is only on the way to something listed is just passed through: never packed or linked.
+            dns[:] = [d for d in dns if rules.included(pre + "/" + nfc(d)) or rules.leads_to_included(pre + "/" + nfc(d)) and not
+                      (d.lower() in PACK_DIRS or d.lower().endswith(".git") or os.path.islink(os.path.join(dp, d)))]
+            fns = [f for f in fns if rules.included(pre + "/" + nfc(f))]
+            if rel != "." and rules.included(pre):
+                s.dirs.add(pre)
+                if not dns and not [f for f in fns if f.lower() not in JUNK]:
+                    s.empty.append(pre)
+            keep = []
+            in_env = "pyvenv.cfg" in fns                # an environment that also holds other files
+            for d in sorted(dns):
+                p, full = pre + "/" + nfc(d), os.path.join(dp, d)
+                others = None if os.path.islink(full) else python_env(full)
+                if any(p == x or p.startswith(x + "/") for x in rules.leave_out):
+                    s.left_out[p] = "left out in the settings"
+                elif os.path.islink(full):
+                    fns.append(d)                       # a link is mirrored as a link
+                elif d.lower() == ".git":
+                    s.repos[pre + "/" + os.path.basename(pre) + BUNDLE_END] = full
+                    s.packs[pre + "/" + os.path.basename(pre) + ".git-settings" + PACK_END] = full
+                elif not os.path.islink(full) and (d in ("site-packages", "dist-packages") or in_env and d.lower() in ENV_PARTS or others == []):
+                    s.code.add(p)
+                    s.left_out[p] = CODE_WHY
+                elif d.lower() in PACK_DIRS:            # an environment with other files in it is still packed whole
+                    s.packs[p + PACK_END] = full
+                elif d.lower().endswith(".git") and looks_like_git(full, _names(full)):
+                    s.repos[p + BUNDLE_END] = full
+                elif d.lower() not in JUNK:
+                    keep.append(d)
+            dns[:] = keep
+            here = set(fns)
+            for fn in sorted(fns):
+                p, full = pre + "/" + nfc(fn), os.path.join(dp, fn)
+                why = rules.why_not(p)
+                if why:
+                    if fn.lower() == ".git":
+                        s.left_out[p] = "a pointer to a git folder kept elsewhere"
+                    elif not why.startswith("Finder"):
+                        s.left_out[p] = why
+                    continue
+                try:
+                    st = os.lstat(full)
+                    if p.lower() in seen_lower:
+                        s.held[p] = "same name as " + seen_lower[p.lower()]
+                        continue
+                    seen_lower[p.lower()] = p
+                    s.real[p], s.sizes[p] = full, st.st_size
+                    if stat.S_ISLNK(st.st_mode):
+                        s.links[p] = "points to " + os.readlink(full)
+                        s.held[p] = "a link"
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        s.held[p] = "not a real file (a socket or pipe)"
+                        continue
+                    if getattr(st, "st_flags", 0) & SF_DATALESS:
+                        s.held[p] = "only in iCloud, not on this Mac's disk"
+                        continue
+                    side = re.sub(r"-(?:wal|shm|journal)$", "", fn)
+                    if side != fn and side in here:
+                        s.left_out[p] = "working part of an open database, already inside its copy"
+                        s.real.pop(p)
+                        continue
+                    if rules.is_big(p, st.st_size):
+                        s.big[p] = "%d %d" % (st.st_size, st.st_mtime_ns)
+                        continue
+                    if 0 <= t - st.st_mtime < cfg["quiet_seconds"] and p not in just_wrote:
+                        s.held[p] = "being edited right now"
+                        continue
+                    sig = [st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns]
+                    hit = cache.get(p)
+                    if hit and hit[0] == sig:
+                        sha, secret, database = hit[1:]
+                    else:
+                        data = read_file(full)
+                        database = data[:16] == SQLITE
+                        sha, secret = blob_id(data), None if database else secret_in(p, data)
+                    fresh_cache[p] = [sig, sha, secret, database]
+                except OSError as e:
+                    s.held[p] = "could not be read (%s)" % (e.strerror or e)
+                    continue
+                if database:
+                    s.big[p] = "%d %d" % (st.st_size, st.st_mtime_ns)
+                elif secret and p not in allow:
+                    s.held[p] = s.secrets[p] = "possible " + secret[0] + (" on line %d" % secret[1] if secret[1] else "")
+                else:
+                    s.files[p] = sha
+    state["scan_cache"] = fresh_cache
+    return s
+
+
+def _names(folder):
+    try:
+        return set(os.listdir(folder))
+    except OSError:
+        return set()
+
+
+# ---------------------------------------------------------------- merging
+
+def _subsequence(small, big):
+    it = iter(big)
+    return all(any(x == y for y in it) for x in small)
+
+
+def merge3(mac, base, cloud):
+    """Merge whole lines. Returns merged bytes, or None if both changed the same lines."""
+    if mac == cloud or cloud == base:
+        return mac
+    if mac == base:
+        return cloud
+    if any(b"\0" in x for x in (mac, base, cloud)):
+        return None
+    with tempfile.TemporaryDirectory() as td:
+        names = []
+        for n, data in (("m", mac), ("b", base), ("c", cloud)):
+            names.append(os.path.join(td, n))
+            with open(names[-1], "wb") as f:
+                f.write(data)
+        r = subprocess.run(["git", "merge-file", "-p", "--diff3", "--marker-size=%d" % MARK] + names,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=td)
+    if r.returncode == 0:
+        return r.stdout
+    if r.returncode > 127:
+        return None
+    out, part, hunk = [], None, None
+    for line in r.stdout.splitlines(keepends=True):
+        head = line[:MARK]
+        if part is None and head == b"<" * MARK:
+            part, hunk = "m", {"m": [], "b": [], "c": []}
+        elif part == "m" and head == b"|" * MARK:
+            part = "b"
+        elif part == "b" and head == b"=" * MARK:
+            part = "c"
+        elif part == "c" and head == b">" * MARK:
+            if hunk["b"]:
+                return None               # both sides changed existing lines
+            m, c = hunk["m"], hunk["c"]   # both sides only added lines here: keep both
+            if _subsequence(m, c):
+                out += c
+            elif _subsequence(c, m):
+                out += m
+            else:
+                k = 0
+                while k < min(len(m), len(c)) and m[k] == c[k]:
+                    k += 1
+                if m and not m[-1].endswith(b"\n"):
+                    m[-1] += b"\n"
+                out += m + c[k:]
+            part = None
+        elif part:
+            hunk[part].append(line)
+        else:
+            out.append(line)
+    return None if part else b"".join(out)
+
+
+# ---------------------------------------------------------------- the pass
+
+EDITS, SYNC_DIR = "_edits", "_sync"
+GOOGLE_FILES = (".gdoc", ".gsheet", ".gslides", ".gform", ".gdraw", ".gmap", ".gsite")
+
+
+def load_config(path):
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    for k in ("roots", "drive_folder", "include", "big_types", "log_folders", "leave_out", "mac_only_changes", "secret_ok"):
+        if k not in cfg:
+            raise Stop("config.json is missing " + k)
+    for k, v in dict(small_mb=20, quiet_seconds=30, bulk_limit=300, refresh_minutes=60, per_pass_mb=2000, min_free_gb=25,
+                     heartbeat_hours=1, home_folder=HOME).items():
+        cfg.setdefault(k, v)
+    names = [x["name"] for x in cfg["roots"]]
+    if len(set(names)) != len(names) or any("/" in n or n.startswith(("_", ".")) for n in names):
+        raise Stop("folder names in config.json must be different and plain")
+    for p in cfg["include"]:
+        if "*" not in p.split("/")[0] and p.split("/")[0] not in names:
+            raise Stop("%s in \"include\" doesn't start with one of the names under \"roots\"" % p)
+    cfg.setdefault("work_folder", os.path.join(cfg["home_folder"], "state"))
+    # The mirror never copies its own folders or the Drive folder, even if they lie inside a listed folder.
+    own = [expand(cfg[k]) for k in ("home_folder", "work_folder", "drive_folder")]
+    for x in cfg["roots"]:
+        base = expand(x["path"])
+        cfg["leave_out"] = cfg["leave_out"] + [x["name"] + "/" + os.path.relpath(o, base) for o in own if o.startswith(base.rstrip("/") + "/")]
+    return cfg
+
+
+def write_atomic(path, data, like=None, mode=0o644):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".mirror-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, stat.S_IMODE(os.stat(like).st_mode) if like else mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def write_in_place(path, data):
+    """Used in the Drive folder: writing into the same file keeps its Drive link and its version history."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "r+b" if os.path.exists(path) else "wb") as f:
+        f.write(data)
+        f.truncate()
+        f.flush()
+        os.fsync(f.fileno())
+
+
+class JsonFile:
+    """A small JSON file that is only rewritten when something in it changed."""
+
+    def __init__(self, path):
+        self.path, self.data, self.last = path, {}, None
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                self.last = f.read()
+            self.data = json.loads(self.last)
+
+    def save(self):
+        text = json.dumps(self.data, sort_keys=True)
+        if text != self.last:
+            write_atomic(self.path, text.encode(), mode=0o600)
+            self.last = text
+
+
+class Blobs:
+    """Every synced version of every small file, compressed. Used to merge, and to get an old version back."""
+
+    def __init__(self, folder):
+        self.folder = folder
+
+    def _path(self, sha):
+        return os.path.join(self.folder, sha[:2], sha[2:])
+
+    def put(self, data):
+        sha = blob_id(data)
+        if not os.path.exists(self._path(sha)):
+            write_atomic(self._path(sha), zlib.compress(data, 3), mode=0o600)
+        return sha
+
+    def get(self, sha):
+        try:
+            with open(self._path(sha), "rb") as f:
+                return zlib.decompress(f.read())
+        except (OSError, TypeError, zlib.error):
+            return None
+
+
+def sig_of(path):
+    st = os.stat(path)
+    return [st.st_size, st.st_mtime_ns]
+
+
+class Sync:
+    def __init__(self, cfg, allow_bulk=False):
+        self.cfg, self.allow_bulk = cfg, allow_bulk
+        self.rules = Rules(cfg)
+        self.top = expand(cfg["drive_folder"])
+        self.work, self.home = expand(cfg["work_folder"]), expand(cfg["home_folder"])
+        self.review = os.path.join(self.home, "review")
+        for d in (self.work, self.review):
+            os.makedirs(d, exist_ok=True)
+        os.chmod(self.work, 0o700)
+        self.store = JsonFile(os.path.join(self.work, "state.json"))
+        self.cache = JsonFile(os.path.join(self.work, "scan-cache.json"))
+        self.journal = JsonFile(os.path.join(self.work, "journal.json"))
+        self.pulse = JsonFile(os.path.join(self.work, "pulse.json"))
+        self.blobs = Blobs(os.path.join(self.work, "blobs"))
+        self.state = self.store.data
+        self.known = self.state.setdefault("files", {})   # path -> what both sides last agreed on
+        self.reset()
+
+    def reset(self):
+        self.events, self.notes, self.waiting, self.just_wrote = [], [], [], set()
+        self.up = self.got = 0
+
+    # -- helpers
+    def event(self, what, path, detail=""):
+        self.events.append(dict(at=now().isoformat(timespec="seconds"), what=what, path=path, detail=detail))
+
+    def cloud_path(self, p):
+        return os.path.join(self.top, p)
+
+    def set_aside(self, path, data, why):
+        """Keep a cloud version that was not applied. `data` is bytes, or the path of a large file to copy."""
+        big = isinstance(data, str)
+        ident = str(os.stat(data).st_size) + str(os.stat(data).st_mtime_ns) if big else blob_id(data)
+        name = "%s__%s" % (hashlib.sha1((ident + why).encode()).hexdigest()[:8], path.replace("/", "__")[-170:])
+        full = os.path.join(self.review, name)
+        done = self.state.setdefault("reviewed", {})
+        if name in done and os.path.exists(full):
+            return
+        if big:
+            shutil.copyfile(data, full)
+        else:
+            write_atomic(full, data)
+        done[name] = dict(path=path, why=why, at=now().isoformat(timespec="minutes"), big=big)
+        self.store.save()
+        self.event("set aside", path, why)
+
+    def open_reviews(self):
+        done = self.state.get("reviewed", {})
+        return {n: done[n] for n in sorted(os.listdir(self.review)) if n in done}
+
+    def mac_target(self, path):
+        """Absolute Mac path for a mirrored path, refusing anything that leaves its folder."""
+        name, rest = path.split("/", 1)
+        base = os.path.realpath(expand(next(x["path"] for x in self.cfg["roots"] if x["name"] == name)))
+        cur = base
+        for part in rest.split("/")[:-1]:
+            cur = os.path.join(cur, part)
+            if os.path.islink(cur):
+                return None
+        full = os.path.join(base, rest)
+        parent = os.path.realpath(os.path.dirname(full))
+        return full if parent == base or parent.startswith(base + os.sep) else None
+
+    def is_db_helper(self, path):
+        """True if SQLite on this Mac could replay this file into a database. Checked right before every write."""
+        db = db_helper_of(path)
+        full = self.mac_target(db) if db else None
+        return bool(db) and (db.lower().endswith(DB_TYPES) or bool(full and os.path.lexists(full)))
+
+    def old_version_path(self, path):
+        t = now()
+        folder = os.path.join(self.work, "versions", t.strftime("%Y-%m-%d"))
+        os.makedirs(folder, exist_ok=True)
+        return os.path.join(folder, t.strftime("%H%M%S-%f") + "__" + path.replace("/", "__")[-170:])
+
+    def put_mac(self, path, old, data, note=""):
+        """Write a small file on the Mac. `old` is the version we expect there (None for a new file)."""
+        full = self.mac_target(path)
+        if not full:
+            self.waiting.append((path, "its folder on the Mac is a link to another place"))
+            return False
+        if self.is_db_helper(path):
+            self.waiting.append((path, "stays in Drive only: it's a working part of a database"))
+            return False
+        try:
+            if old is None:
+                if os.path.lexists(full):
+                    self.waiting.append((path, "the Mac already has something by that name"))
+                    return False
+                write_atomic(full, data)
+            else:
+                cur = read_file(full)
+                if blob_id(cur) != old:
+                    return False                        # an agent on the Mac just saved it; next pass merges
+                write_atomic(self.old_version_path(path), cur, mode=0o600)
+                if blob_id(read_file(full)) != old:
+                    return False
+                write_atomic(full, data, like=full)
+        except OSError as e:
+            self.notes.append("Couldn't write %s: %s" % (path, e.strerror or e))
+            return False
+        self.just_wrote.add(path)
+        self.event("updated on the Mac" if old else "added on the Mac", path, note)
+        self.got += 1
+        return True
+
+    # -- edit notes: for agents that can add files to Drive but not change one
+    def take_edit_notes(self):
+        folder = self.cloud_path(EDITS)
+        if not os.path.isdir(folder):
+            return
+        for name in sorted(os.listdir(folder)):
+            full = os.path.join(folder, name)
+            if name.lower().endswith(GOOGLE_FILES):
+                self.waiting.append((EDITS + "/" + name, "it was saved as a Google file; save it as a plain text file"))
+            elif os.path.isfile(full) and not name.startswith(".") and name.lower() != "how-to.md":
+                text = None
+                try:
+                    text, age = read_file(full).decode("utf-8-sig").replace("\r\n", "\n"), now().timestamp() - os.stat(full).st_mtime
+                    problem = self.apply_note(name, text)
+                except (OSError, UnicodeDecodeError) as e:
+                    problem = "couldn't be read (%s)" % e
+                if text is None:                        # often still on its way from the cloud: the next pass tries again
+                    self.waiting.append((EDITS + "/" + name, problem))
+                elif not problem:
+                    os.unlink(full)                     # goes to Drive's trash
+                elif age > 600 or "format" in problem:  # give a change that is still on its way time to land
+                    write_in_place(os.path.join(folder, "failed", name), ("NOT APPLIED: %s\n\n%s" % (problem, text)).encode())
+                    os.unlink(full)
+                    self.event("edit note not applied", name, problem)
+                else:
+                    self.waiting.append((EDITS + "/" + name, problem))
+
+    def apply_note(self, name, text):
+        """All edits in a note land, or none do. Returns what is wrong, or None."""
+        ready, cur = {}, None
+        for m in re.finditer(r"^FILE:[ \t]*(.+?)[ \t]*$|^<<<FIND[ \t]*\n(.*?)^<<<REPLACE[ \t]*\n(.*?)^<<<END[ \t]*$", text, re.M | re.S):
+            if m.group(1):
+                cur = nfc(m.group(1).strip().strip("`"))
+                why = self.rules.why_not(cur) or ("only the Mac changes it" if self.rules.is_protected(cur) else None)
+                full = None if why else self.mac_target(cur)
+                if why or not full or not os.path.isfile(full):
+                    return "%s: %s" % (cur, why or "there is no such file")
+                if cur not in ready:
+                    data = read_file(full)
+                    if len(data) > self.cfg["small_mb"] << 20 or b"\0" in data[:8192]:
+                        return "%s is not a text file" % cur
+                    ready[cur] = [blob_id(data), data.decode("utf-8", "surrogateescape")]
+            elif cur is None:
+                return "format: the note has to start with a FILE: line"
+            else:
+                find, new = m.group(2), m.group(3)
+                body = ready[cur][1]
+                if not find.strip():
+                    body = body + ("" if body.endswith("\n") or not body else "\n") + new      # empty FIND adds to the end
+                else:                                   # whole lines only, so "item 7" never matches "item 71"
+                    end = "" if body.endswith("\n") else "\n"
+                    padded = "\n" + body + end
+                    hits = len(re.findall("(?=" + re.escape("\n" + find) + ")", padded))
+                    if hits != 1:
+                        return "%s: the lines to find are there %d times, and they have to be there once" % (cur, hits)
+                    body = padded.replace("\n" + find, "\n" + new, 1)[1:]
+                    body = body[:-1] if end and body.endswith("\n") else body
+                ready[cur][1] = body
+        if not ready or text.count("<<<FIND") != text.count("<<<END") or "<<<FIND" not in text:
+            return "format: it needs a FILE: line and <<<FIND, <<<REPLACE and <<<END lines"
+        for p, (old, body) in ready.items():
+            data = body.encode("utf-8", "surrogateescape")
+            if blob_id(data) != old and not self.put_mac(p, old, data, "edit note " + name):
+                return "%s was being changed on the Mac" % p
+        return None
+
+    # -- one pass
+    def run_once(self):
+        cfg, rules, known = self.cfg, self.rules, self.known
+        if not rules.include:
+            raise Stop("nothing is listed under \"include\" in config.json, so nothing is mirrored. Nothing was changed.")
+        if not os.path.isdir(os.path.dirname(self.top)):
+            raise Stop("Google Drive isn't available on this Mac. Open the Google Drive app and check that it's signed in.")
+        if not os.path.isdir(self.top):
+            if known:
+                raise Stop("the mirror folder is missing from Google Drive. Nothing was changed. Check Drive's trash before making a new one.")
+            os.makedirs(self.top)
+        self.take_edit_notes()
+        mac = scan_mac(cfg, rules, self.cache.data, self.just_wrote)
+        self.cache.save()
+        if mac.blocked:
+            self.notes.append("Couldn't read these folders, so nothing in them was changed: " + ", ".join(sorted(mac.blocked)))
+        cloud, cloud_dirs, trouble = {}, set(), []
+        for dp, dns, fns in os.walk(self.top, onerror=lambda e: trouble.append(e.filename)):
+            rel = os.path.relpath(dp, self.top).replace(os.sep, "/")
+            if rel == ".":
+                dns[:] = [d for d in dns if d not in (EDITS, SYNC_DIR)]
+            else:
+                cloud_dirs.add(nfc(rel))
+            for fn in fns:
+                p = nfc(fn if rel == "." else rel + "/" + fn)
+                if p in ("START-HERE.md",) or fn.lower() in JUNK or fn.startswith((".mirror-", "Icon\r", "._")):
+                    continue
+                if p.lower().endswith(GOOGLE_FILES):
+                    self.waiting.append((p, "stays in Drive only: it's a Google file; save it as a plain file to bring it to the Mac"))
+                    continue
+                try:
+                    cloud[p] = sig_of(os.path.join(dp, fn))
+                except OSError:
+                    trouble.append(p)
+        if trouble:
+            raise Stop("part of the Drive folder couldn't be read, so nothing was changed (%s)" % trouble[0])
+
+        lower_mac = {p.lower(): p for p in mac.real}
+        lower_cloud = {p.lower() for p in cloud}
+        for p in list(cloud):                          # left by a program that opened a database in Drive
+            db = db_helper_of(p.lower())
+            if db and p not in mac.files and p not in known and (db.endswith(DB_TYPES) or db in lower_mac or db in lower_cloud):
+                self.waiting.append((p, "stays in Drive only: it's a working part of a database"))
+                cloud.pop(p)
+        wrote = self.journal.data                       # files whose last copy to Drive was cut off
+        to_cloud, to_mac, removed, big_jobs = {}, [], [], []
+
+        for p in list(cloud):                           # "name (1).md": an agent saved a new copy of name.md
+            m = re.match(r"(.+) \(\d+\)(\.[^./]+)$", p)
+            if m and p not in known and p not in mac.real and m.group(1) + m.group(2) in mac.files and m.group(1) + m.group(2) in known:
+                q = m.group(1) + m.group(2)
+                data = read_file(self.cloud_path(p))
+                cur = read_file(mac.real[q])
+                base = self.blobs.get(known[q]["sha"])
+                merged = merge3(cur, base, data) if base is not None else None
+                if blob_id(cur) != mac.files[q]:
+                    continue
+                if merged is None or rules.is_protected(q):
+                    self.set_aside(q, data, "a second copy was saved in Drive, and it clashes with the Mac's version")
+                elif merged != cur:
+                    if not self.put_mac(q, blob_id(cur), merged, "from a second copy saved in Drive"):
+                        continue
+                    mac.files[q], mac.sizes[q] = blob_id(merged), len(merged)
+                os.unlink(self.cloud_path(p))
+                cloud.pop(p)
+
+        for p in sorted(set(mac.files) | set(mac.big) | set(mac.packs) | set(mac.repos) | set(known) | set(cloud)):
+            k = known.get(p)
+            if p in mac.held or mac.is_blocked(p):
+                if p in cloud and (not k or cloud[p] != k["cloud"]) and p in mac.held:
+                    self.waiting.append((p, mac.held[p]))
+                continue
+            if p in mac.big or p in mac.packs or p in mac.repos:
+                big_jobs.append(p)
+                continue
+            m, b = mac.files.get(p), k["sha"] if k else None
+            if p not in cloud:
+                if m is None:
+                    known.pop(p, None)
+                else:
+                    if k and m == b and p not in wrote:
+                        self.set_aside(p + ".delete-request.txt",
+                                       ("Someone removed %s in Drive. The Mac copy was kept and put back in Drive.\n"
+                                        "To remove it for good, delete it on the Mac.\n" % p).encode(), "delete asked for in Drive")
+                    to_cloud[p] = m
+                continue
+            why = rules.why_not(p) if "/" in p else "outside the mirrored folders"
+            if k and p.endswith((PACK_END, BUNDLE_END)):
+                removed.append(p)                       # the packed folder is gone from the Mac
+                continue
+            if m is None and mac.is_code(p):
+                why = why or CODE_WHY
+            if m is None and k is None and (why or p.endswith((PACK_END, BUNDLE_END))):
+                self.waiting.append((p, "stays in Drive only: " + (why or "packed files only go from the Mac to Drive")))
+                continue
+            # What does Drive hold now? Only read the file if its size or time changed.
+            fresh = None
+            if k and cloud[p] == k["cloud"] and p not in wrote:
+                c = b
+            elif cloud[p][0] > cfg["small_mb"] << 20:
+                if m is None and k is None:
+                    big_jobs.append(p)                  # a new large file from the cloud
+                else:
+                    self.set_aside(p, self.cloud_path(p), "a much larger version was saved in Drive")
+                    to_cloud[p] = m
+                continue
+            else:
+                fresh = read_file(self.cloud_path(p))
+                c = blob_id(fresh)
+                if c == b and k:
+                    k["cloud"] = cloud[p]
+            if m is not None and m == c:
+                known[p] = dict(sha=m, cloud=cloud[p])
+                if self.blobs.get(m) is None:
+                    self.blobs.put(fresh if fresh is not None else read_file(mac.real[p]))
+                continue
+            if m is None:
+                if k and c == b:
+                    removed.append(p)                   # deleted on the Mac, or taken off the list
+                elif k:
+                    self.set_aside(p, fresh, "removed on the Mac or from the list, but changed in Drive")
+                    removed.append(p)
+                elif p in mac.real or lower_mac.get(p.lower(), p) != p:
+                    self.waiting.append((p, "stays in Drive only: the Mac has something by that name"))
+                elif rules.is_protected(p):
+                    self.waiting.append((p, "stays in Drive only: only the Mac writes in that folder"))
+                else:
+                    to_mac.append((p, None, fresh))
+                continue
+            if c == b:
+                to_cloud[p] = m
+                continue
+            if p in wrote:                              # our own half-finished copy, most likely
+                self.set_aside(p, fresh, "found in Drive after an interrupted copy")
+                to_cloud[p] = m
+                continue
+            if rules.is_protected(p):
+                self.set_aside(p, fresh, "change to a file that only the Mac changes")
+                to_cloud[p] = m
+                continue
+            if m == b:
+                to_mac.append((p, m, fresh))
+                continue
+            data = read_file(mac.real[p])
+            if blob_id(data) != m:
+                continue                                # changed while we looked; next pass
+            base = self.blobs.get(b) if b else None
+            merged = merge3(data, base, fresh) if base is not None else None
+            if merged is None:
+                self.set_aside(p, fresh, "the Mac and Drive changed the same lines")
+                to_cloud[p] = m
+            elif merged == data:
+                to_cloud[p] = m                         # the Mac already has everything
+            elif secret_in(p, merged) and p not in cfg["secret_ok"]:
+                self.waiting.append((p, "the merged version may hold a password or key"))
+            elif self.put_mac(p, m, merged, "merged: both sides changed different parts"):
+                mac.files[p] = to_cloud[p] = blob_id(merged)
+
+        limit = max(cfg["bulk_limit"], len(known) // 10)
+        if len(removed) > limit and not self.allow_bulk:
+            self.notes.append("%d files would leave Drive at once, so none did. Check, then ask for a one-time bulk run." % len(removed))
+            removed = []
+        if len(to_mac) > limit and not self.allow_bulk:
+            self.notes.append("%d changes arrived from Drive at once, so none were applied to the Mac. Check, then ask for a one-time bulk run." % len(to_mac))
+            to_mac = []
+        self.store.save()
+
+        for p, old, data in to_mac:
+            if self.put_mac(p, old, data):
+                known[p] = dict(sha=self.blobs.put(data), cloud=cloud[p])
+        self.store.save()
+
+        # Copy to Drive in groups. The journal says which copies may be half done if we are cut off.
+        jobs = sorted(to_cloud)
+        for i in range(0, len(jobs), 200):
+            group = jobs[i:i + 200]
+            wrote.update({p: 1 for p in group})
+            self.journal.save()
+            for p in group:
+                try:
+                    data = read_file(mac.real[p])
+                    if blob_id(data) != to_cloud[p]:
+                        wrote.pop(p)
+                        continue                        # changed while we looked; next pass
+                    self.blobs.put(data)
+                    dest = self.cloud_path(p)
+                    # An agent may have saved in Drive since we looked. Then leave it for the next pass.
+                    if (sig_of(dest) if os.path.exists(dest) else None) != cloud.get(p):
+                        wrote.pop(p)
+                        continue
+                    write_in_place(dest, data)
+                    if p in known:
+                        self.event("sent to Drive", p)
+                    known[p] = dict(sha=to_cloud[p], cloud=sig_of(dest))
+                    wrote.pop(p)
+                    self.up += 1
+                except OSError as e:
+                    self.notes.append("Couldn't copy %s to Drive: %s" % (p, e.strerror or e))
+            self.store.save()
+            self.journal.save()
+
+        for p in removed:
+            os.unlink(self.cloud_path(p))               # goes to Drive's trash
+            known.pop(p, None)
+            self.event("removed from Drive", p)
+        self.big_files(mac, cloud, big_jobs, wrote)
+        self.folders(mac, cloud_dirs)
+        self.store.save()
+        self.journal.save()
+        return mac
+
+    def folders(self, mac, cloud_dirs):
+        for p in mac.empty:
+            os.makedirs(self.cloud_path(p), exist_ok=True)
+        for p in sorted(cloud_dirs, key=len, reverse=True):
+            if p.split("/")[0] in self.rules.roots and "/" in p and p in self.state.get("dirs", []) and not mac.is_blocked(p):
+                full = self.mac_target(p)
+                if full and not os.path.isdir(full):
+                    left = [n for n in os.listdir(self.cloud_path(p)) if n.lower() not in JUNK]
+                    if not left:
+                        shutil.rmtree(self.cloud_path(p))
+        self.state["dirs"] = sorted(mac.dirs)
+
+    # -- large files, databases and packed folders
+    def big_files(self, mac, cloud, jobs, wrote):
+        cfg, rules, known = self.cfg, self.rules, self.known
+        t, budget, late = now().timestamp(), cfg["per_pass_mb"] << 20, 0
+        recent = cfg["refresh_minutes"] * 60
+        for p in jobs:
+            dest, k = self.cloud_path(p), known.get(p)
+            there = p in cloud and p not in wrote
+            try:
+                if p in mac.packs or p in mac.repos:
+                    if k and there and t - k.get("at", 0) < recent:
+                        if k.get("held"):
+                            mac.held[p] = mac.secrets[p] = k["held"]
+                        continue
+                    if budget <= 0:
+                        late += 1
+                        continue
+                    budget -= self.send_pack(mac, p, dest, k, there, wrote)
+                    continue
+                if p not in mac.big:                    # new in Drive
+                    full = self.mac_target(p)
+                    if rules.is_protected(p) or not full or os.path.lexists(full) or self.is_db_helper(p):
+                        self.waiting.append((p, "stays in Drive only: the Mac has something by that name"))
+                        continue
+                    sha = copy_checked(dest, full, cloud[p][0])
+                    known[p] = dict(mac="%d %d" % tuple(sig_of(full)), sha=sha, cloud=cloud[p], at=int(t))
+                    self.event("added on the Mac", p)
+                    self.got += 1
+                    continue
+                src, sig = mac.real[p], mac.big[p]
+                changed = False
+                if there and k and cloud[p] != k["cloud"]:
+                    if file_hash(dest) == k["sha"]:
+                        k["cloud"] = cloud[p]
+                    else:
+                        changed = True
+                if there and not k:
+                    if cloud[p][0] == mac.sizes[p] and file_hash(dest) == file_hash(src):
+                        known[p] = dict(mac=sig, sha=file_hash(src), cloud=cloud[p], at=int(t))
+                        continue
+                    self.set_aside(p, dest, "the Mac and Drive had different versions")
+                elif changed:
+                    if sig == k.get("mac") and read_file(src, 16) != SQLITE and not rules.is_protected(p) and not self.is_db_helper(p):
+                        new = src + ".mirror-new"
+                        sha = copy_checked(dest, new, cloud[p][0])
+                        shutil.copymode(src, new)
+                        if "%d %d" % tuple(sig_of(src)) != sig:
+                            os.unlink(new)
+                            continue
+                        old = self.old_version_path(p)
+                        try:
+                            os.link(src, old)           # keeps the old version without a second copy
+                        except OSError:
+                            shutil.copy2(src, old)
+                        os.replace(new, src)
+                        known[p] = dict(mac="%d %d" % tuple(sig_of(src)), sha=sha, cloud=cloud[p], at=int(t))
+                        self.event("updated on the Mac", p)
+                        self.got += 1
+                        continue
+                    self.set_aside(p, dest, "changed in Drive, but the Mac's version is kept")
+                elif there and sig == k.get("mac"):
+                    continue
+                elif there and t - k.get("at", 0) < recent:
+                    continue                            # logs and databases change all the time; once an hour is enough
+                if budget <= 0 or shutil.disk_usage(self.work).free - mac.sizes[p] < cfg["min_free_gb"] << 30:
+                    late += 1
+                    continue
+                if not k and 0 <= t - os.stat(src).st_mtime < cfg["quiet_seconds"] and not p.lower().endswith((".log", ".db", ".sqlite", ".sqlite3")):
+                    continue                            # still being written, such as a recording
+                budget -= mac.sizes[p]
+                self.send_big(mac, p, src, dest, sig, k, there, wrote)
+            except (OSError, sqlite3.Error, subprocess.SubprocessError) as e:
+                self.notes.append("Couldn't copy %s: %s" % (p, getattr(e, "strerror", None) or e))
+        if late:
+            self.notes.append("%d large files are still on their way to Drive. They go a few at a time." % late)
+
+    def write_big(self, p, src, dest, size, sha, wrote):
+        wrote[p] = 1                                    # if we are cut off, the half copy is never trusted
+        self.journal.save()
+        if copy_checked(src, dest, size) != sha:
+            raise OSError("it changed while it was copied")
+
+    def finish_big(self, p, record, wrote):
+        known = p in self.known
+        self.known[p] = record
+        self.store.save()
+        wrote.pop(p, None)
+        self.journal.save()
+        self.up += 1
+        if not known:
+            self.event("sent to Drive", p)
+
+    def send_big(self, mac, p, src, dest, sig, k, there, wrote):
+        with tempfile.TemporaryDirectory(dir=self.work) as td:
+            size = mac.sizes[p]
+            if read_file(src, 16) == SQLITE:            # a safe copy even while an app is writing to it
+                snap = snapshot_db(src, td)
+                src, size = snap, os.stat(snap).st_size
+            sha, secret = scan_stream(src, p, size)
+            if secret and p not in self.cfg["secret_ok"]:
+                mac.held[p] = mac.secrets[p] = "possible " + secret[0] + (" on line %d" % secret[1] if secret[1] else "")
+                return
+            if not (there and k and sha == k["sha"]):
+                self.write_big(p, src, dest, size, sha, wrote)
+        self.finish_big(p, dict(mac=sig, sha=sha, cloud=sig_of(dest), at=int(now().timestamp())), wrote)
+
+    def send_pack(self, mac, p, dest, k, there, wrote):
+        """Packed folders and git histories. One way, from the Mac to Drive. Returns bytes sent."""
+        repo = mac.repos.get(p)
+        mark = git_mark(repo) if repo else folder_mark(mac.packs[p])
+        if mark is None:
+            return 0                                    # a repository with no history yet
+        at = int(now().timestamp())
+        if k and k.get("mac") == mark and (there or k.get("held")):
+            k["at"] = at
+            if k.get("held"):
+                mac.held[p] = mac.secrets[p] = k["held"]
+            return 0
+        if shutil.disk_usage(self.work).free < self.cfg["min_free_gb"] << 30:
+            self.notes.append("This Mac is short of space, so %s is waiting." % p)
+            return 0
+        omitted = []
+        with tempfile.TemporaryDirectory(dir=self.work) as td:
+            tmp = os.path.join(td, "pack")
+            if repo:
+                seen = self.state.setdefault("clean_history", {})
+                if p not in self.cfg["secret_ok"]:
+                    bad = history_secret(repo, seen.get(p, []))
+                    if bad:
+                        mac.held[p] = mac.secrets[p] = bad
+                        self.known[p] = dict(mac=mark, sha="", cloud=cloud_or_none(dest), at=at, held=bad)
+                        return 0
+                seen[p] = sorted(set(re.findall(r"[0-9a-f]{40}", mark)))
+                repo_git(repo, "bundle", "create", "-q", tmp, "--all")
+            else:
+                omitted = pack_folder(mac.packs[p], tmp)
+            size, sha = os.stat(tmp).st_size, file_hash(tmp)
+            self.write_big(p, tmp, dest, size, sha, wrote)
+        self.finish_big(p, dict(mac=mark, sha=sha, cloud=sig_of(dest), at=at, omitted=omitted[:50]), wrote)
+        return max(size, 1)
+
+    # -- reports
+    def not_here(self, mac):
+        """Everything on the Mac that the mirror doesn't hold as it is, so nothing goes missing silently."""
+        L = ["# What is not in Drive as it is on the Mac", ""]
+        L += ["Only these are mirrored: " + ", ".join("`%s`" % p for p in self.rules.include) + ". Everything else exists on the Mac only and isn't listed here.", ""]
+        head = len(L)
+        packs = {p: v["held"] for p, v in self.known.items() if v.get("held")}
+        secrets = {**self.state.get("big_secrets", {}), **mac.secrets, **packs}
+        rows = [("Kept on the Mac because of a likely password, key or recovery phrase", secrets),
+                ("Files left out of a packed folder for the same reason",
+                 {p + ": " + o: "" for p, v in self.known.items() for o in v.get("omitted", [])}),
+                ("Can't be copied right now", {p: w for p, w in mac.held.items() if p not in secrets and p not in mac.links and "edited right now" not in w}),
+                ("Links to another file or folder (Drive has no such thing)", mac.links),
+                ("Not copied", mac.left_out)]
+        for title, items in rows:
+            if items:
+                L += ["## " + title, ""] + ["- `%s`%s" % (p, ": " + w if w else "") for p, w in sorted(items.items())] + [""]
+        if len(L) == head:
+            L.append("Nothing else. Everything on that list is here.")
+        return "\n".join(L) + "\n"
+
+    def status_text(self, mac, for_mac):
+        rev = self.open_reviews()
+        L = ["# Mac and Drive sync", "", "- Working. Last pass: %s" % now().strftime("%Y-%m-%d %H:%M %Z"),
+             "- Files mirrored: %d" % sum(not v.get("held") for v in self.known.values()),
+             "- Kept on the Mac because of a likely password or key: %d (see NOT-HERE.md)" % (len(mac.secrets) + len(self.state.get("big_secrets", {}))),
+             "- Waiting for review: %d" % len(rev)]
+        if for_mac:
+            L += ["- This pass: %d sent, %d received" % (self.up, self.got),
+                  "- Older versions of anything replaced: %s" % os.path.join(self.work, "versions")]
+        else:
+            L += ["", "The Mac syncs every minute or so while it is awake. If the time above is more than two hours",
+                  "old, the Mac is probably asleep: changes made here are safe and land when it wakes."]
+        L.append("")
+        if self.notes:
+            L += ["## Needs a look", ""] + ["- " + n for n in self.notes] + [""]
+        if rev:
+            L += ["## Waiting for review", ""]
+            L += ["- `%s`: %s (%s), saved as `%s`" % (x["path"], x["why"], x["at"], n) for n, x in rev.items()] + [""]
+        if self.waiting:
+            L += ["## Changes in Drive that can't reach the Mac yet", ""] + ["- `%s`: %s" % w for w in sorted(set(self.waiting))] + [""]
+        recent = self.state.get("recent", [])
+        if recent:
+            L += ["## Recent changes", ""] + ["- %s %s: `%s` %s" % (e["at"][:16].replace("T", " "), e["what"], e["path"], e["detail"])
+                                              for e in reversed(recent)] + [""]
+        return "\n".join(L)
+
+    def report(self, mac):
+        if self.events:
+            with open(os.path.join(self.work, "changes.jsonl"), "a", encoding="utf-8") as f:
+                for e in self.events:
+                    f.write(json.dumps(e, ensure_ascii=False) + "\n")
+        self.state["recent"] = (self.state.get("recent", []) + self.events)[-40:]
+        write_atomic(os.path.join(self.home, "STATUS.md"), self.status_text(mac, True).encode())
+        write_atomic(os.path.join(self.home, "NOT-HERE.md"), self.not_here(mac).encode())
+        out, pages = {}, os.path.join(os.path.dirname(os.path.abspath(__file__)), "pages")
+        for src, dest in (("start-here.md", "START-HERE.md"), ("edit-notes.md", EDITS + "/HOW-TO.md")):
+            for folder in (self.home, pages):           # your own version of a page wins
+                if dest not in out and os.path.exists(os.path.join(folder, src)):
+                    out[dest] = read_file(os.path.join(folder, src))
+        out[SYNC_DIR + "/NOT-HERE.md"] = self.not_here(mac).encode()
+        for n, x in self.open_reviews().items():
+            if not x.get("big"):
+                out[SYNC_DIR + "/review/" + n] = read_file(os.path.join(self.review, n))
+        P, t = self.pulse.data, now().timestamp()
+        body = re.sub(r"Last pass: .*", "", self.status_text(mac, False))
+        if body != P.get("shown") or t - P.get("shown_at", 0) > self.cfg["heartbeat_hours"] * 3600:
+            out[SYNC_DIR + "/STATUS.md"] = self.status_text(mac, False).encode()
+            P.update(shown=body, shown_at=t)
+        for p, data in out.items():
+            full = self.cloud_path(p)
+            if not os.path.exists(full) or read_file(full) != data:
+                write_in_place(full, data)
+        shown = self.cloud_path(SYNC_DIR + "/review")
+        for n in os.listdir(shown) if os.path.isdir(shown) else []:
+            if SYNC_DIR + "/review/" + n not in out and not n.startswith("."):
+                os.unlink(os.path.join(shown, n))
+        P.update(last_ok=now().isoformat(timespec="seconds"), failing_since=None)
+        self.pulse.save()
+        self.store.save()
+
+    def failed(self, why):
+        P, t = self.pulse.data, now()
+        if not P.get("failing_since"):
+            P.update(failing_since=t.isoformat(timespec="seconds"), told=False)
+        body = ["# Mac and Drive sync", "", "- NOT WORKING since %s" % P["failing_since"][:16].replace("T", " "),
+                "- Problem: %s" % why, "- Last pass that worked: %s" % P.get("last_ok", "never"), "",
+                "Nothing is lost. Changes wait on both sides until this is fixed.", ""]
+        write_atomic(os.path.join(self.home, "STATUS.md"), "\n".join(body).encode())
+        if (t - dt.datetime.fromisoformat(P["failing_since"])).total_seconds() > 3600 and not P.get("told") \
+                and sys.platform == "darwin":
+            subprocess.run(["/usr/bin/osascript", "-e", 'display notification "Your files have not synced with Drive for over an hour. '
+                            'Details are in STATUS.md in the mirror folder." with title "Mac and Drive sync"'], timeout=20)
+            P["told"] = True
+        self.pulse.save()
+
+    def run(self):
+        with open(os.path.join(self.work, "lock"), "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                print("Another pass is running.")
+                return 0
+            if os.path.exists(os.path.join(self.home, "PAUSED")):
+                print("Paused (remove the file PAUSED to go on).")
+                return 0
+            try:
+                self.reset()
+                mac = self.run_once()
+                held = self.state.setdefault("big_secrets", {})
+                held.update({p: w for p, w in mac.secrets.items() if p in mac.big})
+                for p in [p for p in held if p not in mac.big or p in self.known]:
+                    held.pop(p)
+                self.report(mac)
+                if self.up or self.got or sys.stdout.isatty():
+                    print("%s %d sent, %d received" % (now().strftime("%Y-%m-%d %H:%M"), self.up, self.got))
+                return 0
+            except (Stop, subprocess.SubprocessError, OSError) as e:
+                self.failed(str(e))
+                print("Stopped: %s" % e, file=sys.stderr)
+                return 1
+
+    def preview(self):
+        if not self.rules.include:
+            print("Nothing is listed under \"include\" in config.json, so nothing would be mirrored.")
+            return 0
+        mac = scan_mac(self.cfg, self.rules, {}, set())
+        by = {}
+
+        def add(p, kind, size):
+            k = "/".join(p.split("/")[:2]) if p.count("/") > 1 else p.split("/")[0] + " (top level)"
+            row = by.setdefault(k, {"s": [0, 0], "b": [0, 0], "p": [0, 0]})
+            row[kind][0] += 1
+            row[kind][1] += size
+        for p in mac.files:
+            add(p, "s", mac.sizes[p])
+        for p in mac.big:
+            add(p, "b", mac.sizes[p])
+        for p, folder in list(mac.packs.items()) + list(mac.repos.items()):
+            add(p, "p", folder_size(folder))
+        tot = {k: sum(r[k][1] for r in by.values()) / 1e9 for k in "sbp"}
+        drive = os.path.dirname(self.top)
+        L = ["# What would be mirrored to Google Drive", "", "Made %s. Nothing has been uploaded." % now().strftime("%Y-%m-%d %H:%M"), "",
+             "- Total: up to %.1f GB" % sum(tot.values()),
+             "- Ordinary files: %d, %.2f GB" % (len(mac.files), tot["s"]),
+             "- Large files, audio, video and databases: %d, %.2f GB" % (len(mac.big), tot["b"]),
+             "- Packed folders and git histories: %d, %.2f GB before packing" % (len(mac.packs) + len(mac.repos), tot["p"]),
+             "- Kept on the Mac because of a likely password, key or recovery phrase: %d so far (large files are checked as they are copied)" % len(mac.secrets),
+             "- Google Drive on this Mac: %s" % ("found" if os.path.isdir(drive) else "NOT FOUND at " + drive),
+             "- Free space on this Mac: %.0f GB" % (shutil.disk_usage(self.work).free / 1e9), "",
+             "| Folder | Files | MB | Large | MB | Packed | MB |", "|---|---:|---:|---:|---:|---:|---:|"]
+        L += ["| %s | %d | %.1f | %d | %.1f | %d | %.1f |" % (k, r["s"][0], r["s"][1] / 1e6, r["b"][0], r["b"][1] / 1e6, r["p"][0], r["p"][1] / 1e6)
+              for k, r in sorted(by.items(), key=lambda x: -sum(v[1] for v in x[1].values()))]
+        if mac.blocked:
+            L += ["", "## Couldn't be read", ""] + ["- " + b for b in mac.blocked]
+        L += ["", self.not_here(mac)[2:]]
+        write_atomic(os.path.join(self.home, "PREVIEW.md"), ("\n".join(L) + "\n").encode())
+        print("\n".join(L[:60]))
+        return 0
+
+
+def cloud_or_none(path):
+    return sig_of(path) if os.path.exists(path) else None
+
+
+# ---------------------------------------------------------------- large files and packed folders
+
+def file_hash(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(4 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def copy_checked(src, dest, size):
+    """Copy exactly `size` bytes into dest, in place, so Drive keeps the same file. Returns the sha256 written."""
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    h, left = hashlib.sha256(), size
+    with open(src, "rb") as a, open(dest, "r+b" if os.path.exists(dest) else "wb") as b:
+        while left > 0:
+            chunk = a.read(min(left, 4 << 20))
+            if not chunk:
+                raise OSError("file got shorter while it was copied")
+            left -= len(chunk)
+            h.update(chunk)
+            b.write(chunk)
+        b.truncate()
+        b.flush()
+        os.fsync(b.fileno())
+    return h.hexdigest()
+
+
+def snapshot_db(src, folder):
+    """A consistent copy of a database, without touching it or its folder. Returns the path of the copy."""
+    snap = os.path.join(folder, "snapshot")
+    # Newer SQLite makes helper files next to a closed WAL database just by reading it, so don't open that one.
+    closed = read_file(src, 20)[18:20] == b"\2\2" and not os.path.exists(src + "-wal")
+    a = sqlite3.connect(":memory:" if closed else "file:%s?mode=ro" % quote(src), uri=not closed, timeout=20)
+    try:
+        if closed:
+            raise sqlite3.OperationalError("unable to open without leaving helper files")
+        b = sqlite3.connect(snap)
+        try:
+            a.backup(b)
+        finally:
+            b.close()
+        return snap
+    except sqlite3.OperationalError as e:
+        if not re.search("unable to open|readonly", str(e)):
+            raise                                       # such as locked: the next pass tries again
+    finally:
+        a.close()
+    # A database that no program has open may lack the helper files a read-only look needs. Copy it with any
+    # unfinished changes, make sure nothing moved meanwhile, and let SQLite put the private copy in order.
+    def look():
+        return {x: sig_of(src + x) for x in ("", "-wal", "-journal") if os.path.exists(src + x)}
+    snap, before = os.path.join(folder, "closed"), look()
+    for x, sig in before.items():
+        copy_checked(src + x, snap + x, sig[0])
+    if look() != before:
+        raise OSError("it changed while it was copied")
+    c = sqlite3.connect(snap)
+    try:
+        c.execute("select count(*) from sqlite_master").fetchone()
+        c.execute("pragma wal_checkpoint(truncate)").fetchone()
+    finally:
+        c.close()
+    return snap
+
+
+def folder_size(folder):
+    total = 0
+    for dp, _, fns in os.walk(folder):
+        for fn in fns:
+            try:
+                total += os.lstat(os.path.join(dp, fn)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def pack_list(folder):
+    """Files to pack. For a .git folder only its settings: the history goes in its own file."""
+    git = os.path.basename(folder).lower() == ".git"
+    for dp, dns, fns in os.walk(folder):
+        dns.sort()
+        rel = os.path.relpath(dp, folder)
+        if git and rel == ".":
+            dns[:] = [d for d in dns if d in ("hooks", "info")]
+            fns = [f for f in fns if f == "config"]
+        for name in [d for d in dns if os.path.islink(os.path.join(dp, d))] + sorted(fns):
+            if not name.endswith(".sample") or not git:
+                yield os.path.normpath(os.path.join(rel, name))
+
+
+def folder_mark(folder):
+    h = hashlib.sha1()
+    for rel in pack_list(folder):
+        try:
+            st = os.lstat(os.path.join(folder, rel))
+        except OSError:
+            continue
+        h.update(("%s %d %d %o\n" % (rel, st.st_size, st.st_mtime_ns, st.st_mode)).encode("utf-8", "surrogateescape"))
+    return h.hexdigest()
+
+
+def pack_folder(folder, dest):
+    omitted, top = [], os.path.basename(folder)
+    with tarfile.open(dest, "w:gz", compresslevel=3) as tar:
+        for rel in pack_list(folder):
+            full = os.path.join(folder, rel)
+            try:
+                st = os.lstat(full)
+                if stat.S_ISREG(st.st_mode):
+                    if KEY_FILES.match(os.path.basename(rel)):
+                        omitted.append(rel)
+                        continue
+                    if st.st_size < 50 << 20:
+                        data = read_file(full)
+                        env = os.path.basename(rel).startswith(".env") and find_secret(data.decode("utf-8", "replace"), False)
+                        url = rel == "config" and find_secret(data.decode("utf-8", "replace"))
+                        if env or url or find_secret_bytes(data):
+                            omitted.append(rel)
+                            continue
+                elif not stat.S_ISLNK(st.st_mode):
+                    continue
+                tar.add(full, arcname=os.path.join(top, rel), recursive=False)
+            except FileNotFoundError:
+                continue
+    return omitted
+
+
+def repo_git(repo, *args, data=None, ok=(0,)):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+    r = subprocess.run(["git", "-c", "safe.directory=*", "-c", "core.fsmonitor=false", "--git-dir", repo] + list(args),
+                       input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=1800)
+    if r.returncode not in ok:
+        raise OSError("git: " + (r.stderr.decode("utf-8", "replace").strip().splitlines() or ["failed"])[-1])
+    return r.stdout
+
+
+def git_mark(repo):
+    refs = repo_git(repo, "for-each-ref", "--format=%(refname) %(objectname)").decode("utf-8", "replace")
+    return refs + repo_git(repo, "rev-parse", "HEAD", ok=(0, 128)).decode("utf-8", "replace") if refs.strip() else None
+
+
+def history_secret(repo, clean):
+    """Look for keys in every old version kept in a git history. `clean` lists commits already checked."""
+    if clean:
+        got = repo_git(repo, "cat-file", "--batch-check", data=("\n".join(clean) + "\n").encode()).decode()
+        clean = [x.split()[0] for x in got.splitlines() if not x.endswith("missing")]
+    listed = repo_git(repo, "rev-list", "--objects", "--all", "--not", *clean).decode("utf-8", "replace").splitlines()
+    names = {x[:40]: x[41:] for x in listed}
+    kinds = repo_git(repo, "cat-file", "--batch-check", data=("\n".join(names) + "\n").encode()).decode().splitlines() if names else []
+    want = [x.split()[0] for x in kinds if x.split()[1] == "blob" and int(x.split()[2]) < 20 << 20]
+    for i in range(0, len(want), 200):
+        out = repo_git(repo, "cat-file", "--batch", data=("\n".join(want[i:i + 200]) + "\n").encode())
+        at = 0
+        while at < len(out):
+            end = out.index(b"\n", at)
+            sha, _, size = out[at:end].decode().split()
+            data = out[end + 1:end + 1 + int(size)]
+            at = end + 2 + int(size)
+            hit = secret_in(names[sha] or "x", data)
+            if hit:
+                return "possible %s in an old version of %s" % (hit[0], names[sha])
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="mirror", description="Two-way mirror between chosen folders on this Mac and Google Drive.")
+    ap.add_argument("command", choices=["preview", "run"])
+    ap.add_argument("--config", default=DEFAULT_CONFIG)
+    ap.add_argument("--allow-bulk", action="store_true")
+    a = ap.parse_args()
+    try:
+        s = Sync(load_config(a.config), a.allow_bulk)
+    except (Stop, OSError, ValueError) as e:
+        print("Stopped: %s" % e, file=sys.stderr)
+        return 1
+    return s.preview() if a.command == "preview" else s.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

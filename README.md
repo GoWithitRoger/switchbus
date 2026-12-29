@@ -2,7 +2,7 @@
 
 **switchbus lets the AI coding assistants on your Mac see what each other are doing, message each other, and take turns on heavy work so the Mac doesn't freeze.**
 
-Named for its two jobs (a shared bus for messages and a switch that lets heavy jobs take turns), it works with Claude Code (Terminal or desktop app), Codex, Gemini CLI, and Antigravity. You set it up once; after that the assistants use it on their own, entirely on your Mac, with no server and no account.
+Named for its two jobs (a shared bus for messages and a switch that lets heavy jobs take turns), it works with Claude Code (Terminal or desktop app), Codex, Gemini CLI, and Antigravity. You set it up once; after that the assistants use it on their own, entirely on your Mac, with no server and no account. The one exception is `mirror`, an optional extra that copies files you choose to Google Drive and is off unless you set it up.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/two-assistants-dark.svg">
@@ -16,7 +16,7 @@ Named for its two jobs (a shared bus for messages and a switch that lets heavy j
 
 I run Claude Code, Codex, and Antigravity in parallel across several projects on one 24 GB Mac, directing AI coding agents to write the code while I make the product and safety calls. Three decisions shaped it:
 
-- **Plain CLI commands, no server or MCP layer.** Every assistant already runs shell commands, so two dependency-free Python files work across every tool with no background daemon to keep alive and no protocol adapter to maintain.
+- **Plain CLI commands, no server or MCP layer.** Every assistant already runs shell commands, so dependency-free Python files work across every tool with no background daemon to keep alive and no protocol adapter to maintain.
 - **Kernel `flock` for liveness and GPU-inclusive hard memory limits.** Honor-system PID files went stale whenever an assistant crashed, and RAM-only checks missed Metal/MLX allocations on Apple Silicon unified memory until macOS froze. Kernel file locks (which release automatically when a process dies) and sampling macOS physical footprint (GPU included) plus resident size four times a second fixed both.
 - **Explicit human approval for anything risky.** Assistants act on each other's messages for local, reversible work (like editing a branch), while outward or irreversible actions (sending, pushing, publishing, deleting, spending) always require my own word.
 
@@ -53,9 +53,13 @@ If you run more than one AI assistant at a time:
 
 You need `compute` only if your assistants run AI models on the Mac itself (transcribing audio or tagging photos locally, for example) or run large builds. Otherwise install `bus` alone.
 
+**`mirror` (optional) shares chosen files with assistants that can't reach your Mac.** It keeps the folders you list the same in Google Drive, both ways, so an assistant in a phone or web app can read and update them. It is not part of the normal setup, and unlike the rest it sends files off your Mac and lets a cloud assistant change them. [Read what that means first](docs/mirror.md).
+
+To see what every assistant did, including ones that are not on your Mac, [keep one shared list of the work](docs/work-log.md). That is a way of using a spreadsheet, not a program.
+
 ## Is it safe?
 
-- **Nothing goes online.** Messages are files in your home folder. Your assistants do send what they read to their own AI provider, as with everything else in a session.
+- **`bus` and `compute` put nothing online.** Messages are files in your home folder. The optional `mirror` does: it copies the files you list to your Google Drive. Your assistants do send what they read to their own AI provider, as with everything else in a session.
 - **You approve every change.** Setup shows each change first and asks separately for each assistant before adding instructions to it. It backs up every file it touches, never replaces one, and one command undoes it all.
 - **Another assistant's message can't approve anything risky.** Assistants act on each other's messages for work that can be undone, such as editing a file on a branch. Sending, pushing, publishing, deleting or spending still needs your own word. The instructions say so in those words.
 - **It doesn't interrupt you.** Messages go between assistants. Waiting for one costs no tokens, and assistants wake only for messages addressed to them, not for routine updates.
@@ -89,25 +93,27 @@ Then start a new session in each assistant so it picks up its instructions. To r
 
 ## How it was built
 
-Both tools are single Python files with no dependencies, run as ordinary Terminal commands, so every assistant can use them without plugins. Setup is a script (`install.py`) with `--dry-run` previews, automatic backups, and `uninstall`, rather than steps an assistant improvises. Details: [how `bus` works](docs/bus.md), [how `compute` works](docs/compute.md).
+Each tool is a single Python file with no packages to install, run as ordinary Terminal commands, so every assistant can use them without plugins. Setup is a script (`install.py`) with `--dry-run` previews, automatic backups, and `uninstall`, rather than steps an assistant improvises. Details: [how `bus` works](docs/bus.md), [how `compute` works](docs/compute.md), [how `mirror` works](docs/mirror.md).
 
 Left out on purpose: messaging between computers, a web dashboard, and passwords between assistants (they all run as you on one machine).
 
 ## Try the 5-second demo and tests
 
-Everything runs against real processes in temporary folders (nothing is mocked and `~/.agents` is never touched):
+Everything runs in temporary folders, and `~/.agents` is never touched. The `bus`, `compute` and setup tests run real processes with nothing mocked; the `mirror` tests use real files in a pretend Drive folder, and a few make a copy fail on purpose:
 
 ```sh
 python3 demo/demo.py                              # 5-second end-to-end check of bus and compute
 python3 -m unittest discover -s tests -v          # installer dry-run, backup, and uninstall tests
 python3 -m unittest discover -s bus/tests -v      # real-process bus tests (~30 s)
 python3 -m unittest discover -s compute/tests -v  # real-process scheduler tests (~70 s, macOS only)
+python3 -m unittest discover -s mirror/tests -v   # mirror tests (~10 s, macOS only)
 ```
 
 ## Limits
 
 - One Mac only.
 - `compute` is macOS-only and was tuned on a 24 GB Mac; settings for other sizes are estimated, not measured.
+- `mirror` is macOS-only and works with one Google Drive folder. The version here has been tested against a pretend Drive folder; the private version it comes from runs against a real one.
 - Assistant-driven setup has not yet been tried on a fresh Mac in every assistant.
 
 ## About
@@ -118,7 +124,7 @@ I built this for my own Mac, where Claude Code, Codex, and Antigravity work on s
 |---|---|
 | [`docs/`](docs/) | Install guide and how each tool works |
 | [`agent-instructions/`](agent-instructions/) | What your assistants are told |
-| [`bus/`](bus/), [`compute/`](compute/) | The two programs and their tests |
+| [`bus/`](bus/), [`compute/`](compute/), [`mirror/`](mirror/) | The programs and their tests |
 | [`demo/`](demo/), `tests/` | The demo, and tests for setup |
 | `assets/` | Pictures, the script that draws them, and the script that records the real output they show |
 

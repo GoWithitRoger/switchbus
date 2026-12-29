@@ -1,0 +1,29 @@
+{
+  "drive_folder": "~/Library/CloudStorage/GoogleDrive-YOUR-ADDRESS/My Drive/Mac Mirror",
+  "roots": [
+    {"name": "Projects", "path": "~/Projects"},
+    {"name": "Notes", "path": "~/Notes"}
+  ],
+  "include": [],
+  "leave_out": [],
+  "mac_only_changes": [
+    "*/AGENTS.md", "*/CLAUDE.md", "*/CLAUDE.local.md", "*/GEMINI.md", "*/SKILL.md", "*/.mcp.json",
+    "*/.claude/*", "*/.codex/*", "*/.gemini/*", "*/.agents/*", "*/.cursor/*",
+    "*/.vscode/*", "*/.husky/*", "*/.envrc"
+  ],
+  "secret_ok": [],
+  "big_types": [
+    ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".caf", ".aif", ".aiff",
+    ".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm",
+    ".db", ".sqlite", ".sqlite3", ".parquet", ".npy", ".npz", ".pt", ".pth", ".safetensors", ".gguf", ".onnx", ".bin",
+    ".zip", ".gz", ".tgz", ".tar", ".7z", ".rar", ".dmg", ".iso", ".pkg", ".log"
+  ],
+  "log_folders": ["log", "logs", "run-logs"],
+  "small_mb": 20,
+  "bulk_limit": 300,
+  "quiet_seconds": 30,
+  "refresh_minutes": 60,
+  "per_pass_mb": 2000,
+  "min_free_gb": 25,
+  "heartbeat_hours": 1
+}
