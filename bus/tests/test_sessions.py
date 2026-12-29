@@ -77,7 +77,7 @@ class SessionTest(unittest.TestCase):
 
 class Hooks(SessionTest):
     def test_start_and_end_show_without_the_agent_doing_anything(self) -> None:
-        self.assertEqual(self.hook("start", CLAUDE_CODE_ENTRYPOINT="claude-desktop").stdout, "")
+        self.hook("start", CLAUDE_CODE_ENTRYPOINT="claude-desktop")
         (row,) = self.rows("agents")
         self.assertEqual((row["agent"], row["status"], row["present"], row["project"], row["where"], row["app"]),
                          (None, "active", True, "my-app", "this-machine", "claude-desktop"))
@@ -86,6 +86,25 @@ class Hooks(SessionTest):
         self.assertEqual((row["status"], row["present"], row["endedBy"]), ("left", False, "session end (other)"))
         (row,) = self.rows("activity", "--json")
         self.assertEqual((row["status"], row["automatic"], bool(row["started"]), bool(row["ended"])), ("left", True, True, True))
+
+    def told(self, given: dict | None = None, harness: str = "claude", **env: str) -> str:
+        out = self.hook("start", harness, given, **env).stdout
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else ""
+
+    def test_a_starting_claude_session_is_told_to_join_the_bus(self) -> None:
+        new = self.told(CLAUDE_CODE_ENTRYPOINT="claude-desktop")
+        self.assertIn("bus hello --as claude/ROLE", new)
+        self.assertIn("set_session_title", new)
+        resumed = self.told({"source": "resume"}, CLAUDE_CODE_ENTRYPOINT="claude-desktop")
+        self.assertIn("re-arm", resumed)
+        self.assertIn("name you already have", resumed)
+        self.assertNotIn("set_session_title", self.told(CLAUDE_CODE_ENTRYPOINT="cli"))  # it has no rename tool
+
+    def test_workers_subagents_compaction_and_other_apps_are_told_nothing(self) -> None:
+        self.assertEqual(self.told(CLAUDE_CODE_ENTRYPOINT="claude-sdk-py"), "")
+        self.assertEqual(self.told({"agent_id": "x"}), "")
+        self.assertEqual(self.told({"source": "compact"}), "")
+        self.assertEqual(self.told(harness="codex"), "")
 
     def test_records_are_never_delivered_or_counted(self) -> None:
         self.hook("start")
@@ -139,7 +158,7 @@ class Hooks(SessionTest):
         app = subprocess.Popen([sys.executable, "-c", script, f"'{sys.executable}' '{BUS}' session --harness claude --event start; true"],
                                env=self.env, stdout=subprocess.PIPE, text=True)
         self.addCleanup(app.stdout.close)
-        self.assertEqual(app.stdout.readline(), "ready\n")
+        self.assertIn("ready\n", (app.stdout.readline(), app.stdout.readline()))  # the hook's reminder comes first
         self.ok("hello", "--as", "claude/a", "--project", "p", "--doing", "x", CLAUDE_CODE_SESSION_ID=SID)
         self.assertEqual([r["status"] for r in self.rows("agents")], ["active"])
         app.send_signal(signal.SIGKILL)
@@ -293,6 +312,20 @@ class Activity(SessionTest):
         hello = {"kind": "hello", "project": "p", "doing": "x", "from": "claude/a"}
         self.write({**hello, "at": ago(days=5)}, {**hello, "at": ago(minutes=5)})
         self.assertEqual([r["status"] for r in self.rows("activity", "--json", "--since", "7d")], ["quiet", "active"])
+
+
+class NewNames(SessionTest):
+    def test_a_new_name_skips_older_announcements_but_not_messages_that_name_it(self) -> None:
+        self.ok("send", "--from", "codex/b", "--to", "all", "--subject", "old news")
+        self.ok("send", "--from", "codex/b", "--to", "claude/new", "--subject", "for you")
+        self.ok("hello", "--as", "claude/new", "--project", "my-app", "--doing", "x")
+        self.assertEqual([m["subject"] for m in self.rows("wait", "--for", "claude/new", "--timeout", "5s")], ["for you"])
+        self.ok("send", "--from", "codex/b", "--to", "all", "--subject", "fresh news")
+        self.assertEqual([m["subject"] for m in self.rows("wait", "--for", "claude/new", "--timeout", "5s")], ["fresh news"])
+        self.ok("hello", "--as", "claude/new", "--project", "my-app", "--doing", "y")  # a later hello hides nothing
+        self.ok("send", "--from", "codex/b", "--to", "all", "--subject", "third")
+        self.ok("hello", "--as", "claude/new", "--project", "my-app", "--doing", "z")
+        self.assertEqual([m["subject"] for m in self.rows("inbox", "--for", "claude/new", "--unread")], ["third"])
 
 
 class NoWake(SessionTest):

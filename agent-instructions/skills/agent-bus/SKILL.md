@@ -83,7 +83,8 @@ States: `working`, `idle`, `blocked`, `needs-user`. Scheduled or unattended work
 - **Claude desktop app:** call the session tool `set_session_title` with `session_id: "self"` (load it with ToolSearch if it is deferred). If the user set the title by hand, the app asks them first; accept a no.
 - **Claude Code in a terminal:** start it with `claude --name claude/ROLE`; in a running session only the person can type `/rename claude/ROLE`.
 - **Codex:** use its thread-title tool (`set_thread_title`) if your session has one.
-- **Antigravity, claude.ai chats, and any session without a rename tool:** say once, in one line, the exact name to type as the title. Never edit an app's own database or session files to rename a thread.
+- **Antigravity:** rename your own conversation with `UpdateConversation` (`annotations.title`), as shown in the app's built-in `conversations` skill. Use only that command, only on your own conversation, and never print its token.
+- **claude.ai chats, and any session without a rename tool:** leave the title alone and do not ask the user to type one. Your bus name still identifies you here. Never edit an app's own database or session files to rename a thread.
 - **Then record it:** pass `--title` with the title you set on `hello`. If the rename did not happen, record the title really shown, not the one you wanted.
 
 Record the link so `bus agents` can show it:

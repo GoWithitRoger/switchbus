@@ -439,7 +439,7 @@ def hook_entries(harness: str) -> List[Any]:
         return [("SessionStart", command("start", 5))]
     if harness == "gemini":
         return [("SessionStart", {"hooks": [command("start", 5000)]}), ("SessionEnd", {"hooks": [command("end", 5000)]})]
-    start = command("start", 5, **({"async": True} if harness == "claude" else {}))
+    start = command("start", 5)  # never async for Claude Code: the reminder it prints must arrive before the first turn
     return [("SessionStart", {"matcher": "startup|resume|clear|fork", "hooks": [start]}),
             ("SessionEnd", {"hooks": [command("end", 5 if harness == "claude" else 3)]})]
 

@@ -80,7 +80,7 @@ It follows [docs/install.md](docs/install.md), a short guide that says where to 
 |---|---|
 | The two commands | `~/.agents/bus/`, `~/.agents/compute/` |
 | A few standing instructions per assistant you approve ([read them](agent-instructions/)) | `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.gemini/config/rules/` |
-| Optional: session hooks, so each app records its sessions on the bus | `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/settings.json`, `~/.gemini/config/hooks.json` |
+| Optional: session hooks, so each app records its sessions on the bus (in Claude Code they also remind each session to join it) | `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/settings.json`, `~/.gemini/config/hooks.json` |
 | Two how-to guides the assistants open when needed | `~/.agents/skills/`, `~/.claude/skills/` |
 | Optional: a once-a-minute cleanup job | `~/Library/LaunchAgents/local.switchbus.compute-reaper.plist` |
 | A record of all this, and backups | `~/.agents/switchbus/` |

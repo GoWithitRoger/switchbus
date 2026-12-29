@@ -76,7 +76,7 @@ bus session --harness H --event start|end        for harness hooks only; reads t
 ```
 
 - A message has `id` (`m-` and six hex digits), `at` (UTC), `from`, `to`, `kind` (default `ping`), `subject` (at most 200 characters), and optionally `body` (at most 8,000), `refs` (up to 8 absolute paths) and `replyTo` (must exist).
-- `--to all` reaches every agent except the sender. `--to project:SLUG` reaches every agent whose latest `hello` names that project, as its main project or one it follows, that is listening or was seen within 24 hours and has not said `bye`; the sender is told who was left out, and it is refused when nobody is there.
+- `--to all` reaches every agent except the sender. A new name does not get the ones sent before its first record, normally its first `hello`, so say hello before `wait`; plain `inbox` still lists them. `--to project:SLUG` reaches every agent whose latest `hello` names that project, as its main project or one it follows, that is listening or was seen within 24 hours and has not said `bye`; the sender is told who was left out, and it is refused when nobody is there.
 - `--no-wake` wakes nobody: the message waits in each recipient's backlog. Use it for news that needs no action now.
 - `hello --project main,other` names a main project first and others the agent follows.
 - `hello`, `bye`, `label` and `state` are records in the same log; they are never delivered and do not count as messages.
@@ -113,7 +113,7 @@ bus: note: codex/tests is not listening now (last seen 2026-12-08T11:02:54.953Z)
 
 ## Display titles
 
-People see agent sessions by the title in their app, which they can rename. The always-on instructions tell each agent to make that title the same as its bus name, shortened if it is over 60 characters. Only the title is ever shortened; the bus name stays the full `harness/role`. Not every app lets an agent rename its own thread; where it cannot, the agent tells you the name to type. `hello --title --session --app` records the link, and `label` updates it later (it records who set it). `bus agents` shows the newest recorded title.
+People see agent sessions by the title in their app, which they can rename. The always-on instructions tell each agent to make that title the same as its bus name, shortened if it is over 60 characters. Only the title is ever shortened; the bus name stays the full `harness/role`. Not every app lets an agent rename its own thread; where it cannot, the title stays as it is and the bus name still identifies the agent. `hello --title --session --app` records the link, and `label` updates it later (it records who set it). `bus agents` shows the newest recorded title.
 
 On macOS, when an agent's `app` is `claude-desktop` or `antigravity` and its session id is known, `bus agents` also tries to read the current title from the app's own files: Claude desktop's session files under `~/Library/Application Support/Claude/claude-code-sessions/`, or Antigravity's `~/.gemini/antigravity/conversation_summaries.db` opened read-only (`immutable=1`). These are best-effort adapters for files the apps may change without notice; when a read fails, the recorded title is used (`titleSource` says which). `AGENT_BUS_CLAUDE_SESSIONS` and `AGENT_BUS_ANTIGRAVITY_DB` point them elsewhere.
 
@@ -177,6 +177,8 @@ Asked "who is working right now?", an agent reads those rows and answers in its 
 | Codex | `~/.codex/hooks.json` | start, resume, end, once the user trusts the two hooks with `/hooks` |
 | Gemini CLI | `~/.gemini/settings.json` | start, end |
 | Antigravity (app and CLI) | `~/.gemini/config/hooks.json` | start of a new conversation only; it has no session-end hook. Its last activity is read from its own conversation database |
+
+**Startup reminder.** In Claude Code the start hook also gives the session a short text: pick a bus name, rename the session where the app allows it, say hello, listen, and say bye at the end. A resumed session is told to say hello again and re-arm its listener, which stopped with the old process. Background workers, subagents and other harnesses get no text. The wording is `REMINDER_NEW` and `REMINDER_RESUMED` in `bus/bus`. The hook must not be `async`, or the text arrives too late. An install made before this version has `"async": true` on that hook in `~/.claude/settings.json`; remove that one setting.
 
 Background workers (`claude -p`, `codex exec`, anything another agent started, Antigravity child conversations) are marked `worker` and hidden unless you add `--workers` or they say hello. Subagents inside a session are not recorded.
 

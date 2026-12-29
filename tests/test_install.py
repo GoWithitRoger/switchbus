@@ -153,6 +153,7 @@ class InstallerTest(unittest.TestCase):
         starts = merged["hooks"]["SessionStart"]
         self.assertEqual(starts[0]["hooks"][0]["command"], "echo mine")
         self.assertEqual(len(starts), 2)
+        self.assertNotIn("async", starts[1]["hooks"][0])  # async would deliver the reminder too late
         once = self.snapshot()
         self.assertEqual(self.install("hooks", "--add", "claude,codex").returncode, 0)
         self.assertEqual(self.snapshot(), once)
@@ -162,9 +163,12 @@ class InstallerTest(unittest.TestCase):
         for event, given in (("SessionStart", {"session_id": "abc-1", "cwd": str(self.home), "source": "startup"}),
                              ("SessionEnd", {"session_id": "abc-1", "reason": "logout"})):
             command = merged["hooks"][event][-1]["hooks"][0]["command"]
-            ran = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(given), env=self.env,
+            # An agent may be running this test; without the variable the session would count as its worker.
+            ran = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(given),
+                                 env={**self.env, "AGENT_BUS_AGENT_PROCESSES": "outer-agent"},
                                  capture_output=True, text=True, timeout=30)
-            self.assertEqual((ran.returncode, ran.stdout), (0, ""), ran.stderr)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual("bus hello --as claude/ROLE" in ran.stdout, event == "SessionStart")  # the reminder
         records = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual([(r["kind"], r["event"], r["session"]) for r in records],
                          [("session", "start", "abc-1"), ("session", "end", "abc-1")])

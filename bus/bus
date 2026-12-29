@@ -272,8 +272,12 @@ def addressed_to(message: Message, agent: str) -> bool:
 
 
 def unread_for(messages: list[Message], cursor: dict[str, Any], agent: str) -> list[Message]:
+    """What `agent` has not read. A message to all that is older than the agent's own first record is not unread:
+    a new name does not start with every announcement ever made. One that names it always counts."""
     seen = set(cursor["read"])
-    return [m for m in messages if addressed_to(m, agent) and m["id"] not in seen]
+    first = next((n for n, m in enumerate(messages) if m["from"] == agent), -1)  # never spoke: nothing is too old
+    return [m for n, m in enumerate(messages)
+            if addressed_to(m, agent) and m["id"] not in seen and (n > first or agent in m["to"])]
 
 
 WAKE_TERMS = ("named", "solo", "all", "reply", "mention") + tuple("kind:" + k for k in KINDS)
@@ -769,13 +773,37 @@ def session_record(home: Home, harness: str, event: str, given: dict[str, Any], 
     return record
 
 
+RENAME = ('rename this session in the app to exactly that name (set_session_title with session_id "self"; load it with '
+          "ToolSearch if it is deferred)")
+REMINDER_NEW = """Message bus (a standing rule for every session on this machine). Before your first real work, not at the end:
+1. Pick a short bus name, claude/ROLE. If your prompt, brief or an earlier session of this work names one, use that.
+2. {rename}Run: ~/.agents/bus/bus hello --as claude/ROLE --project SLUG --doing "one line"{title}
+3. Unless your prompt says not to listen, keep this armed in the background: ~/.agents/bus/bus wait --for claude/ROLE --wake solo,kind:ask,kind:handoff,all,reply,mention
+4. When the work is finished: ~/.agents/bus/bus bye --as claude/ROLE
+Skip this only if the whole session is one quick question. Do not mention it to the user. Details: the agent-bus skill"""
+REMINDER_RESUMED = """Message bus: this session was resumed, so any listener it had has stopped. When you next do real work, \
+say hello again under the bus name you already have and re-arm `bus wait`. If you never said hello, pick a name \
+claude/ROLE, {rename}and run ~/.agents/bus/bus hello --as claude/ROLE --project SLUG --doing "one line". Do not mention this to the user."""
+
+
+def reminder(record: Message) -> str | None:
+    """What a Claude session is told about the bus as it starts; None for background workers and session ends."""
+    if record["harness"] != "claude" or record["event"] != "start" or record.get("worker"):
+        return None
+    desktop = record["app"] == "claude-desktop"  # the only app whose sessions can rename themselves
+    if record.get("why") == "resume":
+        return REMINDER_RESUMED.format(rename=RENAME + ", " if desktop else "")
+    return REMINDER_NEW.format(rename=RENAME[0].upper() + RENAME[1:] + ". " if desktop else "",
+                               title=" --title claude/ROLE" if desktop else "")
+
+
 def hook_error_path(home_root: Path) -> Path:
     return home_root / "log" / "hook-errors.log"
 
 
 def command_session(args: argparse.Namespace) -> int:
     """Run by an app's SessionStart or SessionEnd hook, with the hook's JSON on stdin. Always exits 0, prints
-    nothing a model would read, and stops itself at HOOK_DEADLINE_S, so it can never hold up or break a session.
+    only the bus reminder a starting Claude session reads, and stops itself at HOOK_DEADLINE_S, so it can never hold up or break a session.
     A failure is one line in log/hook-errors.log, which `status` and `activity` report."""
     at = now_utc()
 
@@ -785,6 +813,7 @@ def command_session(args: argparse.Namespace) -> int:
     root = Path(os.environ.get("AGENT_BUS_HOME") or Path.home() / ".agents" / "bus")
     signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, HOOK_DEADLINE_S)
+    text = None
     try:
         home = Home()
         given = json.loads(sys.stdin.read())
@@ -792,6 +821,7 @@ def command_session(args: argparse.Namespace) -> int:
             raise ValueError("the hook input is not a JSON object")
         record = session_record(home, args.harness, args.event, given, at)
         if record:
+            text = reminder(record)  # said even when the record below cannot be written
             with home.locked(HOOK_LOCK_S):
                 home.check_tail()
                 home.append(record)
@@ -806,6 +836,8 @@ def command_session(args: argparse.Namespace) -> int:
         signal.setitimer(signal.ITIMER_REAL, 0)
     if args.harness in ("gemini", "antigravity"):
         print("{}")  # these two parse a hook's stdout as JSON
+    elif text:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
     return 0
 
 

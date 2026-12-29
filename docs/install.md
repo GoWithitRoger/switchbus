@@ -112,7 +112,7 @@ The installer backs up each file first and adds one block between `<!-- switchbu
 
 ### 7. Stop 4: session hooks (optional)
 
-Explain in two sentences: with these hooks, each harness writes one record to the bus when a session starts and, where the harness allows it, when it ends, so `bus agents` and `bus activity` show every session even if the agent never says hello. A record holds ids, the harness, a project name and times; never a prompt, a path or a transcript. Ask per harness.
+Explain in two sentences: with these hooks, each harness writes one record to the bus when a session starts and, where the harness allows it, when it ends, so `bus agents` and `bus activity` show every session even if the agent never says hello. A record holds ids, the harness, a project name and times; never a prompt, a path or a transcript. In Claude Code the start hook also reminds each session to join the bus: say so, because it adds a short text to every session. Ask per harness.
 
 ```sh
 python3 install.py hooks --add claude,codex,gemini,antigravity --dry-run
