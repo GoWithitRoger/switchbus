@@ -301,18 +301,19 @@ class SchedulerTest(unittest.TestCase):
                              "--memory-gb", "17", "--start", "+1s", "--duration", "1m")
         self.assertEqual(plain.returncode, REFUSED, plain.stderr)  # over 16 GB needs an exclusive booking
         booked = self.compute("book", "--agent", "test", "--project", "other", "--purpose", "big", "--kind", "model",
-                              "--memory-gb", "17", "--start", "+2s", "--duration", "1m", "--exclusive")
+                              "--memory-gb", "17", "--start", "+6s", "--duration", "1m", "--exclusive")
+        # The cpu job below is refused if its 1 s would reach the window, so a slow machine needs these seconds.
         self.assertEqual(booked.returncode, 0, booked.stderr)
         booking = booked.stdout.strip()
         too_big = self.compute("run", *self.claim_flags(memory=19, expect="5s", yields="--no-yield"), "--exclusive",
                                "--booking", booking, *words, "--", "true")
         self.assertEqual(too_big.returncode, REFUSED, too_big.stderr)
         cpu = self.start("run", *self.claim_flags(kind="cpu", memory=1, expect="1s", yields="--no-yield"),
-                         "--", "sleep", "3")  # ends after the window opens
+                         "--", "sleep", "8")  # ends after the window opens
         self.wait_for("granted")
         big = self.start("run", *self.claim_flags(memory=17, expect="5s", yields="--no-yield"), "--exclusive",
                          "--booking", booking, *words, "--", "sleep", "2")
-        self.wait_for("granted", count=2, seconds=15)
+        self.wait_for("granted", count=2, seconds=25)
         self.assertEqual(cpu.wait(timeout=20), 0)  # overdue once the window opens, but a no-yield job runs on
         beside = self.compute("run", *self.claim_flags(kind="cpu", memory=0.5), "--no-wait", "--", "true")
         self.assertEqual(beside.returncode, BUSY, beside.stderr)  # nothing starts beside an exclusive job

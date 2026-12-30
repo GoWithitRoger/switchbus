@@ -10,9 +10,13 @@ jobs:
           python-version: "3.12"
       - run: python -m unittest discover -s bus/tests -v
       - run: python -m unittest discover -s compute/tests -v
+        if: "!cancelled()"  # one failure must not hide the rest
       - run: python -m unittest discover -s mirror/tests -v
+        if: "!cancelled()"
       - run: python -m unittest discover -s tests -v
+        if: "!cancelled()"
       - run: python demo/demo.py
+        if: "!cancelled()"
   linux-bus:
     runs-on: ubuntu-latest
     steps:
